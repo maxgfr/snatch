@@ -84,6 +84,9 @@ assert_output "--help shows --cookies" "\-\-cookies" \
 assert_output "--help shows --quality" "\-\-quality" \
   bash "$SCRIPT" --help
 
+assert_output "--help shows --browser" "\-\-browser" \
+  bash "$SCRIPT" --help
+
 assert_output "--help shows --verbose" "\-\-verbose" \
   bash "$SCRIPT" --help
 
@@ -104,21 +107,26 @@ assert_exit "no args exits 1" 1 \
 assert_output "no args shows error" "Missing URL" \
   bash "$SCRIPT"
 
-assert_exit "unknown flag exits 1" 1 \
+# Unknown flags are forwarded to yt-dlp now, so without a URL the only
+# complaint left is the missing URL.
+assert_exit "unknown flag without URL exits 1" 1 \
   bash "$SCRIPT" --bogus
 
-assert_output "unknown flag shows error" "Unknown option" \
+assert_output "unknown flag without URL shows Missing URL" "Missing URL" \
   bash "$SCRIPT" --bogus
 
 assert_exit "multiple unknown flags exits 1" 1 \
   bash "$SCRIPT" --foo --bar
+
+assert_output "-- without URL shows Missing URL" "Missing URL" \
+  bash "$SCRIPT" -- --embed-subs
 
 # --- Missing values for flags requiring arguments --------------------------
 
 echo ""
 echo "-- missing flag values --"
 
-for flag in -o --output -q --quality -c --cookies; do
+for flag in -o --output -q --quality -c --cookies -b --browser; do
   assert_exit "$flag without value exits 1" 1 \
     bash "$SCRIPT" "$flag"
   assert_output "$flag without value shows error" "Missing value" \
@@ -354,6 +362,72 @@ trap "rm -f $FUNC_RESULTS" EXIT
   build_ytdlp_args _t
   args="${_t[*]}"
   run_test "build_ytdlp_args all options" "$(echo "$args" | grep -q "v.%(ext)s" && echo "$args" | grep -q "\-f q" && echo "$args" | grep -q "\-\-cookies c" && echo true || echo false)"
+
+  # --- yt-dlp passthrough -------------------------------------------------
+
+  YTDLP_EXTRA=() COOKIE_BROWSER="" URL=""
+  parse_args --cookies-from-browser brave "https://www.youtube.com/watch?v=x"
+  run_test "parse_args forwards an unknown option with its value" \
+    "$([ "${YTDLP_EXTRA[*]}" = "--cookies-from-browser brave" ] && [ "$URL" = "https://www.youtube.com/watch?v=x" ] && echo true || echo false)"
+
+  YTDLP_EXTRA=() URL=""
+  parse_args --embed-subs "https://www.youtube.com/watch?v=x"
+  run_test "parse_args doesn't let a forwarded flag swallow the URL" \
+    "$([ "${YTDLP_EXTRA[*]}" = "--embed-subs" ] && [ "$URL" = "https://www.youtube.com/watch?v=x" ] && echo true || echo false)"
+
+  YTDLP_EXTRA=() URL=""
+  parse_args --embed-subs --sub-langs fr "https://www.youtube.com/watch?v=x"
+  run_test "parse_args forwards consecutive unknown options" \
+    "$([ "${YTDLP_EXTRA[*]}" = "--embed-subs --sub-langs fr" ] && echo true || echo false)"
+
+  YTDLP_EXTRA=() OUTPUT="" URL=""
+  parse_args "https://example.com/v" -- -o "%(title)s.%(ext)s" "not a url"
+  run_test "parse_args forwards everything after -- verbatim" \
+    "$([ ${#YTDLP_EXTRA[@]} -eq 3 ] && [ "${YTDLP_EXTRA[1]}" = "%(title)s.%(ext)s" ] && [ "${YTDLP_EXTRA[2]}" = "not a url" ] && [ -z "$OUTPUT" ] && [ "$URL" = "https://example.com/v" ] && echo true || echo false)"
+
+  COOKIE_BROWSER="" URL=""
+  parse_args -b "brave:Profile 1" "https://example.com/v"
+  run_test "parse_args -b sets COOKIE_BROWSER" "$([ "$COOKIE_BROWSER" = "brave:Profile 1" ] && echo true || echo false)"
+
+  OUTPUT="" QUALITY="best" COOKIES="" COOKIE_BROWSER="firefox"
+  YTDLP_EXTRA=(-f "bv*+ba")
+  build_ytdlp_args _t
+  run_test "build_ytdlp_args passes --cookies-from-browser" \
+    "$(echo "${_t[*]}" | grep -q "\-\-cookies-from-browser firefox" && echo true || echo false)"
+  run_test "build_ytdlp_args puts forwarded options last (they win)" \
+    "$([ "${_t[${#_t[@]}-2]}" = "-f" ] && [ "${_t[${#_t[@]}-1]}" = "bv*+ba" ] && echo true || echo false)"
+  QUALITY="" COOKIE_BROWSER="" YTDLP_EXTRA=()
+
+  # --- YouTube sign-in handling --------------------------------------------
+
+  run_test "browser_from_id maps Brave's bundle id" "$([ "$(browser_from_id com.brave.Browser)" = brave ] && echo true || echo false)"
+  run_test "browser_from_id maps Chrome's bundle id" "$([ "$(browser_from_id com.google.Chrome)" = chrome ] && echo true || echo false)"
+  run_test "browser_from_id maps Firefox" "$([ "$(browser_from_id org.mozilla.firefox)" = firefox ] && echo true || echo false)"
+  run_test "browser_from_id maps Safari" "$([ "$(browser_from_id com.apple.Safari)" = safari ] && echo true || echo false)"
+  run_test "browser_from_id maps Edge" "$([ "$(browser_from_id com.microsoft.edgemac)" = edge ] && echo true || echo false)"
+  run_test "browser_from_id maps a Linux .desktop name" "$([ "$(browser_from_id google-chrome.desktop)" = chrome ] && [ "$(browser_from_id brave-browser.desktop)" = brave ] && echo true || echo false)"
+  run_test "browser_from_id is empty for a browser yt-dlp can't read (Arc)" "$([ -z "$(browser_from_id company.thebrowser.Browser)" ] && echo true || echo false)"
+  run_test "browser_from_id is empty for nothing" "$([ -z "$(browser_from_id "")" ] && echo true || echo false)"
+
+  YE=$(mktemp)
+  printf '%s\n' "ERROR: [youtube] xu3-frEe4jQ: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication." > "$YE"
+  run_test "ytdlp_wants_login spots YouTube's bot check" "$(ytdlp_wants_login "$YE" && echo true || echo false)"
+  printf '%s\n' "ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found" > "$YE"
+  run_test "ytdlp_wants_login ignores an ordinary failure" "$(ytdlp_wants_login "$YE" && echo false || echo true)"
+  run_test "ytdlp_wants_login is false without a log" "$(ytdlp_wants_login /nonexistent/log && echo false || echo true)"
+  rm -f "$YE"
+
+  COOKIES="" COOKIE_BROWSER="" YTDLP_EXTRA=()
+  run_test "has_user_credentials is false by default" "$(has_user_credentials && echo false || echo true)"
+  YTDLP_EXTRA=(--cookies-from-browser=chrome)
+  run_test "has_user_credentials sees a forwarded --cookies-from-browser" "$(has_user_credentials && echo true || echo false)"
+  YTDLP_EXTRA=()
+  COOKIES="c.txt"
+  run_test "has_user_credentials sees -c" "$(has_user_credentials && echo true || echo false)"
+  COOKIES=""
+
+  run_test "is_youtube_url matches watch URLs" "$(is_youtube_url "https://www.youtube.com/watch?v=x" && is_youtube_url "https://youtu.be/x" && is_youtube_url "https://m.youtube.com/shorts/x" && echo true || echo false)"
+  run_test "is_youtube_url ignores other sites" "$(is_youtube_url "https://notyoutube.com/v" || is_youtube_url "https://site.test/?ref=youtube.com" && echo false || echo true)"
 
   # --- plan helpers -------------------------------------------------------
   # These decide what identity the downloader presents to the CDN, so their

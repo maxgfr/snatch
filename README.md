@@ -33,11 +33,20 @@ Options:
 -o, --output <name>   Output filename (without extension)
 -q, --quality <fmt>   Quality/format selector (passed to yt-dlp -f)
 -c, --cookies <file>  Cookies file (Netscape format, passed to yt-dlp & CDP)
+-b, --browser <name>  Use cookies from this browser (yt-dlp --cookies-from-browser)
 -n, --dry-run         Extract video URLs without downloading
+-a, --all-servers     Try every server on streaming sites
+-i, --interactive     Try every server and prompt for which URL to use
 -d, --verbose         Enable verbose/debug output
 -h, --help            Show this help
 -v, --version         Show version
+-- <yt-dlp options>   Everything after -- goes to yt-dlp as-is
 ```
+
+Options snatch doesn't know are forwarded to yt-dlp, so
+`snatch --cookies-from-browser brave <url>` works. snatch treats the next word
+as the option's value unless it looks like an option or a URL. When that guess
+is wrong, put yt-dlp's options after `--`.
 
 ### Examples
 
@@ -50,6 +59,12 @@ snatch -n 'https://example.com/video-page'
 
 # Use cookies for authenticated sites
 snatch -c cookies.txt 'https://premium-site.com/video'
+
+# Use your browser's session (brave, chrome, firefox, safari, edge, …)
+snatch -b firefox 'https://youtube.com/watch?v=dQw4w9WgXcQ'
+
+# Pass any yt-dlp option through
+snatch 'https://youtube.com/watch?v=dQw4w9WgXcQ' -- --embed-subs --sub-langs fr
 
 # Debug mode to see what's happening
 snatch -d 'https://stubborn-site.com/video'
@@ -90,6 +105,26 @@ it when you're done, it holds live session cookies.
 A DRM-protected stream is reported rather than attempted, and if one happens to
 rank first, snatch falls through to the best clear stream below it instead of
 giving up.
+
+## YouTube: "Sign in to confirm you're not a bot"
+
+YouTube often blocks anonymous downloads with this message. When that happens
+and you gave no cookies of your own, snatch detects your default browser and
+retries once with its cookies:
+
+```
+[snatch] YouTube asks for a signed-in session — retrying with cookies from brave (choose another with -b)
+```
+
+- Be signed in to YouTube in that browser.
+- On macOS, the first time, the system asks to let yt-dlp read the browser's
+  cookie key ("Brave Safe Storage", "Chrome Safe Storage", …). Safari needs
+  Full Disk Access for your terminal.
+- Choose the browser or profile with `-b` (`-b chrome`, `-b 'brave:Profile 1'`)
+  or with `SNATCH_BROWSER=firefox`. You can also pass a cookie file with `-c`.
+
+The browser fallback (CDP) is skipped on YouTube. It can't produce a
+downloadable stream there, so snatch explains what went wrong instead.
 
 ## Captcha-protected sites
 

@@ -7,15 +7,19 @@ Two files: a bash orchestrator and a Node.js CDP extractor.
 ### `download.sh` — Main CLI
 - `VERSION` at top (bumped by semantic-release via `.version-hook.sh`)
 - Deps auto-installed via brew: `node`, `ffmpeg`, `yt-dlp`
-- Flags: `-o/--output`, `-q/--quality`, `-c/--cookies`, `-n/--dry-run`, `-d/--verbose`, `-h/--help`, `-v/--version`
+- Flags: `-o/--output`, `-q/--quality`, `-c/--cookies`, `-b/--browser`, `-n/--dry-run`, `-a/--all-servers`, `-i/--interactive`, `-d/--verbose`, `-h/--help`, `-v/--version`
 - All options requiring a value have safe `$# -lt 2` check
-- Shared yt-dlp args built via `build_ytdlp_args()` (output, quality, cookies)
+- **yt-dlp passthrough** (`YTDLP_EXTRA`): everything after `--` is forwarded verbatim. An unknown option is forwarded too, and the next token counts as its value unless it starts with `-` or contains `://`. yt-dlp exits 2 on an option error: snatch stops there (`ytdlp_bad_options`) instead of falling back to CDP
+- Shared yt-dlp args built via `build_ytdlp_args()` (output, quality + `build_ytdlp_auth_args()`). `build_ytdlp_auth_args()` = `--cookies`, `--cookies-from-browser`, then `YTDLP_EXTRA` **last**, so user options win. The `-g` peeks and dry-run use the same auth args as the download
+- Cookie browser lives in `COOKIE_BROWSER` (from `-b` or `SNATCH_BROWSER`). Not `BROWSER`: that's a standard env var other tools read, and overwriting it would leak into child processes
+- **YouTube bot check**: `run_ytdlp` tees yt-dlp's stderr into `YTDLP_ERR`. If `ytdlp_wants_login` matches ("Sign in to confirm you're not a bot") and `has_user_credentials` is false, `adopt_browser_cookies` sets `COOKIE_BROWSER=$(default_browser)` and yt-dlp is retried once. `default_browser` reads the https handler from LaunchServices (`plutil` + `node`) on macOS, and `xdg-settings` on Linux. It maps the result through the pure `browser_from_id`, which returns empty for browsers yt-dlp can't read (Arc)
+- On YouTube URLs (`is_youtube_url`) the CDP fallback is skipped: googlevideo needs player-minted tokens and the extractor ranks youtube hosts last. `youtube_failure_hint` explains the failure instead, quoting yt-dlp's `ERROR:` line. The trailer peek is skipped there too
 - Per-candidate args come from the extraction plan via `plan_ytdlp_args()`; `plan_get()` reads a single field; `cookie_header_for()` builds a `Cookie:` header for the curl/ffmpeg fallbacks so all three downloaders present the same identity
 - `PLAN_JSON` / `COOKIE_JAR` are allocated in `main()`, NOT in `extract_with_cdp()` — that function runs inside a command substitution, so assignments and `TMPFILES` registration made there would be discarded
 - Sourcing with `SNATCH_SOURCE_ONLY=1` loads the functions without running the CLI (used by `test.sh`)
 - Flow:
-  1. Try `yt-dlp` directly
-  2. If fails → CDP extraction via `extract_video_url.mjs`
+  1. Try `yt-dlp` directly (retried with the default browser's cookies on a YouTube bot check)
+  2. If fails → CDP extraction via `extract_video_url.mjs` (never for YouTube URLs)
   3. Download extracted URL via yt-dlp, curl (mp4), or ffmpeg (m3u8/mpd)
 - Referer header passed to all download fallbacks (yt-dlp `--referer`, curl `-e`, ffmpeg `-headers`)
 - Error detection from CDP stderr: 401/403, paywall, DRM, timeout

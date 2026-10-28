@@ -26,6 +26,13 @@ COOKIES=""
 QUALITY=""
 ALL_SERVERS=false
 INTERACTIVE=false
+# Browser to read cookies from (yt-dlp --cookies-from-browser). Also set by
+# the automatic retry when YouTube answers with its "not a bot" check.
+COOKIE_BROWSER="${SNATCH_BROWSER:-}"
+# Options snatch doesn't know, forwarded to yt-dlp verbatim.
+YTDLP_EXTRA=()
+# yt-dlp's stderr from the last run_ytdlp call, kept to recognise the error.
+YTDLP_ERR=""
 
 # Extraction plan (JSON) + cookie jar produced by extract_video_url.mjs.
 # We allocate both here rather than letting the extractor mktemp them, so the
@@ -67,6 +74,11 @@ Options:
   -o, --output <name>   Output filename (without extension)
   -q, --quality <fmt>   Quality/format selector (passed to yt-dlp -f)
   -c, --cookies <file>  Cookies file (Netscape format, passed to yt-dlp & CDP)
+  -b, --browser <name>  Use cookies from this browser (yt-dlp
+                        --cookies-from-browser: brave, chrome, firefox,
+                        safari, edge, ... or e.g. 'brave:Profile 1').
+                        When YouTube asks to sign in, snatch retries with
+                        your default browser automatically.
   -n, --dry-run         Extract video URLs without downloading
   -a, --all-servers     Try every server on streaming sites (slower, finds
                         fallbacks when the default server is dead)
@@ -75,6 +87,8 @@ Options:
   -d, --verbose         Enable verbose/debug output
   -h, --help            Show this help
   -v, --version         Show version
+  -- <yt-dlp options>   Everything after -- goes to yt-dlp as-is. Unknown
+                        options before it are forwarded too.
 
 Examples:
   snatch 'https://youtube.com/watch?v=dQw4w9WgXcQ'
@@ -82,14 +96,11 @@ Examples:
   snatch -n 'https://example.com/video'
   snatch -q 'bestvideo[height<=720]+bestaudio' 'https://youtube.com/watch?v=...'
   snatch -c cookies.txt 'https://premium-site.com/video'
+  snatch -b firefox 'https://youtube.com/watch?v=...'
+  snatch 'https://youtube.com/watch?v=...' -- --embed-subs --sub-langs fr
   snatch -i 'https://streamer.com/episode'   # pick a server interactively
 EOF
   exit 0
-}
-
-usage_short() {
-  err "Run 'snatch --help' for usage."
-  exit 1
 }
 
 # --- Argument parsing ------------------------------------------------------
@@ -110,11 +121,24 @@ parse_args() {
       -c|--cookies)
         if [[ $# -lt 2 ]]; then err "Missing value for $1"; exit 1; fi
         COOKIES="$2"; shift 2 ;;
+      -b|--browser)
+        if [[ $# -lt 2 ]]; then err "Missing value for $1"; exit 1; fi
+        COOKIE_BROWSER="$2"; shift 2 ;;
       -n|--dry-run) DRY_RUN=true; shift ;;
       -a|--all-servers) ALL_SERVERS=true; shift ;;
       -i|--interactive) INTERACTIVE=true; ALL_SERVERS=true; shift ;;
       -d|--verbose) VERBOSE=true; shift ;;
-      -*) err "Unknown option: $1"; usage_short ;;
+      --) shift; YTDLP_EXTRA+=("$@"); break ;;
+      -*)
+        # Not ours: hand it to yt-dlp. We can't know whether it takes a
+        # value, so the next token counts as one unless it looks like an
+        # option or a URL — `--cookies-from-browser brave URL` and
+        # `--embed-subs URL` both parse. Use `--` when that guess is wrong.
+        YTDLP_EXTRA+=("$1"); shift
+        if [[ $# -gt 0 && "$1" != -* && "$1" != *://* ]]; then
+          YTDLP_EXTRA+=("$1"); shift
+        fi
+        ;;
       *) URL="$1"; shift ;;
     esac
   done
@@ -173,13 +197,162 @@ build_ytdlp_args() {
   if [ -n "$QUALITY" ]; then
     _arr+=(-f "$QUALITY")
   fi
+  local auth=()
+  build_ytdlp_auth_args auth
+  _arr+=("${auth[@]}")
+}
+
+# Identity + user options: everything that changes what yt-dlp is allowed to
+# see. Shared by the real download and by the `-g` peeks, so a peek never hits
+# a bot check that the download itself would have passed.
+build_ytdlp_auth_args() {
+  local -n _auth=$1
+  _auth=()
   if [ -n "$COOKIES" ]; then
-    _arr+=(--cookies "$COOKIES")
+    _auth+=(--cookies "$COOKIES")
+  fi
+  if [ -n "$COOKIE_BROWSER" ]; then
+    _auth+=(--cookies-from-browser "$COOKIE_BROWSER")
+  fi
+  # Last, so the user's options override snatch's defaults (yt-dlp keeps the
+  # last value of a repeated option).
+  _auth+=("${YTDLP_EXTRA[@]}")
+}
+
+# --- YouTube sign-in / bot check ------------------------------------------
+
+is_youtube_url() {
+  printf '%s' "$1" | grep -qiE '^([a-z]+://)?([^/]*\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)([/:?]|$)'
+}
+
+# yt-dlp's wording for "this IP needs a signed-in session" on YouTube.
+ytdlp_wants_login() {
+  [ -s "$1" ] && grep -qiE "confirm you.?re not a bot|Sign in to confirm|--cookies-from-browser or --cookies" "$1"
+}
+
+# The user already chose an identity — never second-guess it with ours.
+has_user_credentials() {
+  if [ -n "$COOKIES" ] || [ -n "$COOKIE_BROWSER" ]; then return 0; fi
+  local a
+  for a in "${YTDLP_EXTRA[@]}"; do
+    case "$a" in
+      --cookies|--cookies=*|--cookies-from-browser|--cookies-from-browser=*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# browser_from_id <macOS bundle id | Linux .desktop name> — the matching
+# yt-dlp --cookies-from-browser name, empty when yt-dlp can't read that
+# browser (Arc, …).
+browser_from_id() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    com.brave.browser*|brave*) echo brave ;;
+    com.google.chrome*|google-chrome*) echo chrome ;;
+    org.chromium.chromium*|chromium*) echo chromium ;;
+    com.microsoft.edgemac*|microsoft-edge*) echo edge ;;
+    org.mozilla.firefox*|firefox*) echo firefox ;;
+    com.apple.safari*) echo safari ;;
+    com.vivaldi.vivaldi*|vivaldi*) echo vivaldi ;;
+    com.operasoftware.opera*|opera*) echo opera ;;
+  esac
+}
+
+# The browser the user actually browses with — the one most likely to hold a
+# signed-in YouTube session.
+default_browser() {
+  local id=""
+  local plist="$HOME/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+  if [ "$(uname -s)" = "Darwin" ] && [ -f "$plist" ]; then
+    id=$(plutil -extract LSHandlers json -o - "$plist" 2>/dev/null | node -e '
+      let s = "";
+      process.stdin.on("data", d => s += d).on("end", () => {
+        try {
+          const h = JSON.parse(s).find(h => h.LSHandlerURLScheme === "https");
+          if (h && h.LSHandlerRoleAll) console.log(h.LSHandlerRoleAll);
+        } catch {}
+      });' 2>/dev/null) || id=""
+  elif command -v xdg-settings &>/dev/null; then
+    id=$(xdg-settings get default-web-browser 2>/dev/null) || id=""
+  fi
+  browser_from_id "$id"
+}
+
+# run_ytdlp <args...> — runs yt-dlp with its stderr still on screen, and also
+# copied into $YTDLP_ERR so the caller can tell a bot check from a dead URL.
+# A plain pipeline rather than `2> >(tee …)`: a process substitution may still
+# be writing when the file is grepped. Returns yt-dlp's own exit code
+# (pipefail reports the rightmost failure, and tee doesn't fail).
+run_ytdlp() {
+  local rc=0
+  if [ -z "$YTDLP_ERR" ]; then
+    yt-dlp "$@" || rc=$?
+    return $rc
+  fi
+  { yt-dlp "$@" 2>&1 1>&3 3>&- | tee "$YTDLP_ERR" >&2; } 3>&1 || rc=$?
+  return $rc
+}
+
+# Called after a failed yt-dlp run: when YouTube wants a signed-in session and
+# the user gave no identity of their own, adopt the default browser's cookies.
+# Succeeds when the caller should retry. COOKIE_BROWSER is a global set outside
+# any subshell, so every later yt-dlp call of this run reuses it.
+adopt_browser_cookies() {
+  ytdlp_wants_login "$YTDLP_ERR" || return 1
+  has_user_credentials && return 1
+  local b
+  b=$(default_browser)
+  if [ -z "$b" ]; then
+    warn "Couldn't detect a default browser yt-dlp can read cookies from — use -b <browser>"
+    return 1
+  fi
+  COOKIE_BROWSER="$b"
+  log "YouTube asks for a signed-in session — retrying with cookies from $COOKIE_BROWSER (choose another with -b)"
+  return 0
+}
+
+# yt-dlp exits 2 when it rejects its options. Falling back to CDP would only
+# bury a typo under an unrelated "no video found".
+ytdlp_bad_options() {
+  err "yt-dlp rejected its options (see its error above)"
+  if [ ${#YTDLP_EXTRA[@]} -gt 0 ]; then
+    warn "Forwarded to yt-dlp: ${YTDLP_EXTRA[*]} — check them with 'yt-dlp --help'"
+  fi
+}
+
+# Explain a yt-dlp failure on YouTube. The CDP fallback can't help there:
+# googlevideo streams need tokens only YouTube's own player mints, and the
+# extractor deliberately ranks youtube hosts last.
+youtube_failure_hint() {
+  if ytdlp_wants_login "$YTDLP_ERR"; then
+    if [ -n "$COOKIE_BROWSER" ]; then
+      err "YouTube still asks to sign in, even with cookies from $COOKIE_BROWSER"
+      warn "Sign in to YouTube in $COOKIE_BROWSER, or pick another browser: snatch -b firefox '<url>'"
+    else
+      err "YouTube asks to sign in to confirm you're not a bot"
+      warn "Use your browser's session: snatch -b brave '<url>' (or chrome, firefox, safari…)"
+    fi
+    warn "Or export cookies: snatch -c cookies.txt '<url>'"
+    warn "  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp"
+  else
+    # Quote yt-dlp's own reason: in dry-run its stderr was never shown.
+    local reason=""
+    if [ -s "$YTDLP_ERR" ]; then
+      reason=$(grep -m1 '^ERROR:' "$YTDLP_ERR" || true)
+    fi
+    err "yt-dlp failed on this YouTube URL (the browser fallback can't help on YouTube)"
+    if [ -n "$reason" ]; then warn "yt-dlp: ${reason#ERROR: }"; fi
+    if [ -n "$COOKIE_BROWSER" ] && echo "$reason" | grep -qi "cookie"; then
+      warn "Couldn't read cookies from $COOKIE_BROWSER — pick another browser with -b"
+    else
+      warn "Try updating yt-dlp: brew upgrade yt-dlp"
+    fi
   fi
 }
 
 # --- Download logic --------------------------------------------------------
 
+# Returns 0 on success, 2 when yt-dlp rejected the options, 1 otherwise.
 try_ytdlp() {
   local url="$1"
   log "Trying yt-dlp..."
@@ -192,21 +365,32 @@ try_ytdlp() {
   # Peek at what yt-dlp would download before committing. If yt-dlp's
   # generic extractor is about to pull a YouTube trailer from a non-YouTube
   # page (common on streaming aggregators that embed a trailer iframe),
-  # skip yt-dlp and fall through to CDP extraction instead.
-  local peek
-  peek=$(yt-dlp --no-check-certificates --no-warnings -g "$url" 2>/dev/null | head -5) || peek=""
-  if [ -n "$peek" ]; then
-    if ! echo "$url" | grep -qiE '(youtube\.com|youtu\.be)' \
-       && echo "$peek" | grep -qi 'googlevideo\.com\|youtube\.com'; then
+  # skip yt-dlp and fall through to CDP extraction instead. Skipped on
+  # YouTube itself, where it is pointless and one more request for the bot
+  # check to flag.
+  if ! is_youtube_url "$url"; then
+    local auth=() peek
+    build_ytdlp_auth_args auth
+    peek=$(yt-dlp --no-check-certificates --no-warnings "${auth[@]}" -g "$url" 2>/dev/null | head -5) || peek=""
+    if [ -n "$peek" ] && echo "$peek" | grep -qi 'googlevideo\.com\|youtube\.com'; then
       warn "yt-dlp returned a YouTube URL for a non-YouTube page (likely a trailer) — skipping to CDP extraction"
       return 1
     fi
   fi
 
-  if yt-dlp "${ytdlp_args[@]}" "$url"; then
-    return 0
+  local rc=0
+  run_ytdlp "${ytdlp_args[@]}" "$url" || rc=$?
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && adopt_browser_cookies; then
+    build_ytdlp_args ytdlp_args
+    debug "yt-dlp ${ytdlp_args[*]} $url"
+    rc=0
+    run_ytdlp "${ytdlp_args[@]}" "$url" || rc=$?
   fi
-  return 1
+  case "$rc" in
+    0) return 0 ;;
+    2) return 2 ;;
+    *) return 1 ;;
+  esac
 }
 
 extract_with_cdp() {
@@ -527,7 +711,8 @@ main() {
   PLAN_JSON=$(mktemp)
   COOKIE_JAR=$(mktemp)
   CDP_STDERR=$(mktemp)
-  TMPFILES+=("$PLAN_JSON" "$CDP_STDERR")
+  YTDLP_ERR=$(mktemp)
+  TMPFILES+=("$PLAN_JSON" "$CDP_STDERR" "$YTDLP_ERR")
   # In dry-run the whole point is a command the user can paste later, so the
   # jar it references has to outlive us. Everywhere else it is scratch.
   if ! $DRY_RUN; then
@@ -538,13 +723,24 @@ main() {
   if $DRY_RUN; then
     log "Dry-run mode: extracting URLs only"
 
-    local ytdlp_urls=""
-    ytdlp_urls=$(yt-dlp --no-check-certificates --no-warnings -g "$url" 2>/dev/null) || true
+    local ytdlp_urls="" auth=() rc=0
+    build_ytdlp_auth_args auth
+    ytdlp_urls=$(run_ytdlp --no-check-certificates --no-warnings "${auth[@]}" -g "$url" 2>/dev/null) || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && adopt_browser_cookies; then
+      build_ytdlp_auth_args auth
+      rc=0
+      ytdlp_urls=$(run_ytdlp --no-check-certificates --no-warnings "${auth[@]}" -g "$url" 2>/dev/null) || rc=$?
+    fi
+    if [ "$rc" -eq 2 ]; then
+      tail -3 "$YTDLP_ERR" >&2
+      ytdlp_bad_options
+      exit 1
+    fi
 
     # Reject yt-dlp output if it's a YouTube URL and the input page isn't
     # YouTube — that's the generic extractor pulling a trailer iframe.
     if [ -n "$ytdlp_urls" ]; then
-      if ! echo "$url" | grep -qiE '(youtube\.com|youtu\.be)' \
+      if ! is_youtube_url "$url" \
          && echo "$ytdlp_urls" | grep -qi 'googlevideo\.com\|youtube\.com'; then
         warn "yt-dlp returned a YouTube URL for a non-YouTube page (likely a trailer) — ignoring"
         ytdlp_urls=""
@@ -552,7 +748,14 @@ main() {
     fi
 
     local extracted=""
-    extracted=$(extract_with_cdp "$url") || true
+    if is_youtube_url "$url"; then
+      if [ -z "$ytdlp_urls" ]; then
+        youtube_failure_hint
+        exit 1
+      fi
+    else
+      extracted=$(extract_with_cdp "$url") || true
+    fi
 
     if [ -n "$ytdlp_urls" ]; then
       log "URLs from yt-dlp:"
@@ -588,9 +791,19 @@ main() {
   fi
 
   # Step 1: Try yt-dlp directly
-  if try_ytdlp "$url"; then
+  local rc=0
+  try_ytdlp "$url" || rc=$?
+  if [ "$rc" -eq 0 ]; then
     ok "Download complete!"
     exit 0
+  fi
+  if [ "$rc" -eq 2 ]; then
+    ytdlp_bad_options
+    exit 1
+  fi
+  if is_youtube_url "$url"; then
+    youtube_failure_hint
+    exit 1
   fi
 
   # Step 2: Extract video URL with CDP

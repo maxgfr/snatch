@@ -30,7 +30,7 @@ snatch https://youtube.com/watch?v=dQw4w9WgXcQ
 Options:
 
 ```
--o, --output <name>   Output filename (without extension)
+-o, --output <name>   Output filename (without extension); for a playlist, the folder
 -q, --quality <fmt>   Quality/format selector (passed to yt-dlp -f)
 -c, --cookies <file>  Cookies file (Netscape format, passed to yt-dlp & CDP)
 -b, --browser <name>  Use cookies from this browser (yt-dlp --cookies-from-browser)
@@ -125,6 +125,35 @@ retries once with its cookies:
 
 The browser fallback (CDP) is skipped on YouTube. It can't produce a
 downloadable stream there, so snatch explains what went wrong instead.
+
+## YouTube playlists and Watch Later
+
+```bash
+snatch 'https://www.youtube.com/playlist?list=WL'   # your Watch Later list
+snatch :ytwatchlater                                # same, with yt-dlp's keyword
+snatch -o music 'https://www.youtube.com/playlist?list=PL...'
+```
+
+- **Personal lists** (Watch Later, Liked videos, `/feed/...` pages, `:ytfav`,
+  …) only exist for a signed-in account: without cookies YouTube says "The
+  playlist does not exist". snatch uses your default browser's cookies from
+  the start (choose another with `-b`, or pass a file with `-c`).
+- **One folder per playlist**, named after the playlist, or after `-o` (for a
+  playlist, `-o` names the folder). Files are named
+  `001 - <title> [<id>].<ext>`.
+- **Resumable.** A download archive (`.snatch-archive` in that folder) records
+  every finished video, so rerunning the same command skips them and only
+  retries what failed. A dead or private video doesn't stop the rest: snatch
+  reports how many failed at the end.
+- **Rate limiting.** snatch waits 1 s between requests and 5 to 15 s between
+  videos, to stay under YouTube's limits on long lists. Override with yt-dlp's
+  own options, e.g. `snatch '<playlist>' -- --sleep-interval 0
+  --max-sleep-interval 0 --sleep-requests 0`. Set both intervals together:
+  yt-dlp refuses a `--sleep-interval` above the max (15 s by default here).
+- `snatch -n '<playlist>'` lists the videos' watch URLs without downloading.
+
+`watch?v=…&list=…` URLs (a video opened from a playlist) are left to yt-dlp as
+before.
 
 ## Captcha-protected sites
 

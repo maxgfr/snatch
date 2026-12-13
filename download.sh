@@ -33,6 +33,10 @@ COOKIE_BROWSER="${SNATCH_BROWSER:-}"
 YTDLP_EXTRA=()
 # yt-dlp's stderr from the last run_ytdlp call, kept to recognise the error.
 YTDLP_ERR=""
+# Folder a YouTube playlist is downloaded into. Set by resolve_playlist_dir
+# once yt-dlp has proven it can open the list; empty for everything else, which
+# keeps build_ytdlp_args in single-video mode.
+PLAYLIST_DIR=""
 
 # Extraction plan (JSON) + cookie jar produced by extract_video_url.mjs.
 # We allocate both here rather than letting the extractor mktemp them, so the
@@ -71,7 +75,8 @@ snatch $VERSION - Universal video downloader
 Usage: snatch [options] <URL>
 
 Options:
-  -o, --output <name>   Output filename (without extension)
+  -o, --output <name>   Output filename (without extension). For a playlist,
+                        the folder to download it into (default: its title)
   -q, --quality <fmt>   Quality/format selector (passed to yt-dlp -f)
   -c, --cookies <file>  Cookies file (Netscape format, passed to yt-dlp & CDP)
   -b, --browser <name>  Use cookies from this browser (yt-dlp
@@ -99,6 +104,11 @@ Examples:
   snatch -b firefox 'https://youtube.com/watch?v=...'
   snatch 'https://youtube.com/watch?v=...' -- --embed-subs --sub-langs fr
   snatch -i 'https://streamer.com/episode'   # pick a server interactively
+  snatch 'https://www.youtube.com/playlist?list=WL'   # your Watch Later list
+
+Playlists go into a folder, with your default browser's cookies for personal
+lists (Watch Later, Liked, :ytwatchlater, ...). Rerun the same command to
+resume: videos already downloaded are skipped.
 EOF
   exit 0
 }
@@ -191,7 +201,20 @@ build_ytdlp_args() {
     --retry-sleep "linear=1:5:1"
     --retry-sleep "fragment:linear=1:5:1"
   )
-  if [ -n "$OUTPUT" ]; then
+  if [ -n "$PLAYLIST_DIR" ]; then
+    # The folder is literal text: double any % so yt-dlp doesn't read it as
+    # part of the template. The archive path is never expanded by yt-dlp, so
+    # it takes the folder as-is. Sleeps keep a long list under YouTube's rate
+    # limit; YTDLP_EXTRA comes later, so `-- --sleep-interval 0` still wins.
+    _arr+=(
+      -o "${PLAYLIST_DIR//%/%%}/%(playlist_index)03d - %(title).150B [%(id)s].%(ext)s"
+      --download-archive "$PLAYLIST_DIR/.snatch-archive"
+      --no-abort-on-error
+      --sleep-requests 1
+      --sleep-interval 5
+      --max-sleep-interval 15
+    )
+  elif [ -n "$OUTPUT" ]; then
     _arr+=(-o "${OUTPUT}.%(ext)s")
   fi
   if [ -n "$QUALITY" ]; then
@@ -221,13 +244,55 @@ build_ytdlp_auth_args() {
 
 # --- YouTube sign-in / bot check ------------------------------------------
 
+# Also true for yt-dlp's YouTube keywords (:ytwatchlater, :ytfav, ...), so
+# they never reach the CDP fallback either.
 is_youtube_url() {
-  printf '%s' "$1" | grep -qiE '^([a-z]+://)?([^/]*\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)([/:?]|$)'
+  grep -qiE '^(:yt[a-z]+$|([a-z]+://)?([^/]*\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)([/:?]|$))' <<< "$1"
 }
 
-# yt-dlp's wording for "this IP needs a signed-in session" on YouTube.
-ytdlp_wants_login() {
+# A whole list rather than one video: /playlist, a /feed/ page, a :yt keyword,
+# or list= without v=. `watch?v=x&list=WL` stays a single video.
+is_youtube_playlist_url() {
+  is_youtube_url "$1" || return 1
+  case "$1" in :*) return 0 ;; esac
+  if grep -qiE '^([a-z]+://)?[^/?#]*/(playlist|feed/[^/?#]+)([/?#]|$)' <<< "$1"; then
+    return 0
+  fi
+  # youtu.be/<id>?list=... names a video, like watch?v=.
+  if grep -qiE '^([a-z]+://)?([^/]*\.)?youtu\.be/[^/?#]' <<< "$1"; then
+    return 1
+  fi
+  grep -qE '[?&]list=' <<< "$1" && ! grep -qE '[?&]v=' <<< "$1"
+}
+
+# Lists only the signed-in owner can see: Watch Later (WL), Liked (LL, LM),
+# the matching /feed/ pages and yt-dlp keywords. Without cookies YouTube
+# answers "The playlist does not exist" for them.
+is_personal_youtube_list() {
+  if grep -qiE '^:yt(watchlater|fav|history|subs|rec|notif)$' <<< "$1"; then
+    return 0
+  fi
+  is_youtube_url "$1" || return 1
+  if grep -qE '[?&]list=(WL|LL|LM)([&#]|$)' <<< "$1"; then
+    return 0
+  fi
+  grep -qiE '^([a-z]+://)?[^/?#]*/feed/(watch_later|history|liked|playlists|subscriptions)([/?#]|$)' <<< "$1"
+}
+
+# yt-dlp's wording for YouTube's "not a bot" check — the IP needs a signed-in
+# session, whatever the URL.
+ytdlp_bot_check() {
   [ -s "$1" ] && grep -qiE "confirm you.?re not a bot|Sign in to confirm|--cookies-from-browser or --cookies" "$1"
+}
+
+# ytdlp_wants_login <logfile> [url] — cookies could fix this failure. Beyond
+# the bot check, that covers lists and videos YouTube only shows to a
+# signed-in account (Watch Later reads "The playlist does not exist" without
+# cookies). Those phrases only mean that on YouTube; <url> defaults to $URL.
+ytdlp_wants_login() {
+  ytdlp_bot_check "$1" && return 0
+  [ -s "$1" ] && is_youtube_url "${2:-$URL}" \
+    && grep -qiE "The playlist does not exist|This playlist is private|members-only|Private video" "$1"
 }
 
 # The user already chose an identity — never second-guess it with ours.
@@ -293,13 +358,11 @@ run_ytdlp() {
   return $rc
 }
 
-# Called after a failed yt-dlp run: when YouTube wants a signed-in session and
-# the user gave no identity of their own, adopt the default browser's cookies.
-# Succeeds when the caller should retry. COOKIE_BROWSER is a global set outside
-# any subshell, so every later yt-dlp call of this run reuses it.
-adopt_browser_cookies() {
-  ytdlp_wants_login "$YTDLP_ERR" || return 1
-  has_user_credentials && return 1
+# use_default_browser_cookies <log prefix> — point yt-dlp at the default
+# browser's cookies. Fails, with a warning, when there is no browser yt-dlp
+# can read. Call it outside any subshell: COOKIE_BROWSER is a global, and
+# every later yt-dlp call of this run reuses it.
+use_default_browser_cookies() {
   local b
   b=$(default_browser)
   if [ -z "$b" ]; then
@@ -307,8 +370,17 @@ adopt_browser_cookies() {
     return 1
   fi
   COOKIE_BROWSER="$b"
-  log "YouTube asks for a signed-in session — retrying with cookies from $COOKIE_BROWSER (choose another with -b)"
+  log "$1 cookies from $COOKIE_BROWSER (choose another with -b)"
   return 0
+}
+
+# Called after a failed yt-dlp run: when YouTube wants a signed-in session and
+# the user gave no identity of their own, adopt the default browser's cookies.
+# Succeeds when the caller should retry.
+adopt_browser_cookies() {
+  ytdlp_wants_login "$YTDLP_ERR" || return 1
+  has_user_credentials && return 1
+  use_default_browser_cookies "YouTube asks for a signed-in session — retrying with"
 }
 
 # yt-dlp exits 2 when it rejects its options. Falling back to CDP would only
@@ -324,7 +396,7 @@ ytdlp_bad_options() {
 # googlevideo streams need tokens only YouTube's own player mints, and the
 # extractor deliberately ranks youtube hosts last.
 youtube_failure_hint() {
-  if ytdlp_wants_login "$YTDLP_ERR"; then
+  if ytdlp_bot_check "$YTDLP_ERR"; then
     if [ -n "$COOKIE_BROWSER" ]; then
       err "YouTube still asks to sign in, even with cookies from $COOKIE_BROWSER"
       warn "Sign in to YouTube in $COOKIE_BROWSER, or pick another browser: snatch -b firefox '<url>'"
@@ -334,6 +406,28 @@ youtube_failure_hint() {
     fi
     warn "Or export cookies: snatch -c cookies.txt '<url>'"
     warn "  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp"
+  elif ytdlp_wants_login "$YTDLP_ERR"; then
+    # Private list or video: only the right signed-in account can open it.
+    local reason
+    reason=$(grep -m1 '^ERROR:' "$YTDLP_ERR" || true)
+    if has_user_credentials; then
+      local from="your cookies"
+      if [ -n "$COOKIE_BROWSER" ]; then from="cookies from $COOKIE_BROWSER"; fi
+      if is_personal_youtube_list "$URL"; then
+        err "YouTube didn't recognise your account, even with $from"
+      else
+        err "YouTube refused access, even with $from"
+      fi
+      if [ -n "$reason" ]; then warn "yt-dlp: ${reason#ERROR: }"; fi
+      if [ -n "$COOKIE_BROWSER" ]; then
+        warn "Sign in to YouTube in $COOKIE_BROWSER, or pick another browser: snatch -b firefox '<url>'"
+      fi
+    else
+      err "YouTube only shows this to a signed-in account"
+      if [ -n "$reason" ]; then warn "yt-dlp: ${reason#ERROR: }"; fi
+      warn "Use your browser's session: snatch -b brave '<url>' (or chrome, firefox, safari…)"
+    fi
+    warn "Or export cookies: snatch -c cookies.txt '<url>'"
   else
     # Quote yt-dlp's own reason: in dry-run its stderr was never shown.
     local reason=""
@@ -350,12 +444,112 @@ youtube_failure_hint() {
   fi
 }
 
+# --- YouTube playlists ------------------------------------------------------
+
+# sanitize_dirname <title> — a playlist title made safe as one folder name.
+# Bash strings can't hold NUL, so dropping control characters covers it.
+sanitize_dirname() {
+  local s="$1"
+  s="${s//\//_}"
+  s="${s//:/_}"
+  s=$(printf '%s' "$s" | tr -d '\001-\037\177')
+  # No hidden folder, no leading or trailing blanks.
+  s="${s#"${s%%[![:space:].]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  if [ -z "$s" ]; then s="youtube-playlist"; fi
+  printf '%s' "$s"
+}
+
+# resolve_playlist_dir <url> — set PLAYLIST_DIR: -o when given, else the
+# playlist's title. Reading the title is also the auth probe: when it fails
+# for want of a signed-in session, retry once with the default browser's
+# cookies. Must run in the main shell (never inside $(...)), or both
+# PLAYLIST_DIR and COOKIE_BROWSER would be lost. Returns 0 on success, 2 when
+# yt-dlp rejected the options, 1 otherwise (PLAYLIST_DIR stays empty).
+resolve_playlist_dir() {
+  local url="$1" auth=() title="" rc=0
+  build_ytdlp_auth_args auth
+  title=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist -I 0 \
+    -O "playlist:%(title)s" "${auth[@]}" "$url") || rc=$?
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && adopt_browser_cookies; then
+    build_ytdlp_auth_args auth
+    rc=0
+    title=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist -I 0 \
+      -O "playlist:%(title)s" "${auth[@]}" "$url") || rc=$?
+  fi
+  if [ "$rc" -eq 2 ]; then return 2; fi
+  if [ "$rc" -ne 0 ]; then return 1; fi
+
+  local dir
+  if [ -n "$OUTPUT" ]; then
+    dir="$OUTPUT"
+  else
+    # First line only: a forwarded --print could add more.
+    dir=$(sanitize_dirname "${title%%$'\n'*}")
+  fi
+  # Created up front so the archive always has a home.
+  if ! mkdir -p -- "$dir"; then
+    err "Couldn't create the folder: $dir"
+    return 1
+  fi
+  PLAYLIST_DIR="$dir"
+  return 0
+}
+
+# Download a whole YouTube playlist into PLAYLIST_DIR. The archive makes a
+# rerun skip what is already there; --no-abort-on-error keeps one dead video
+# from stopping the rest. Same return codes as try_ytdlp.
+try_ytdlp_playlist() {
+  local url="$1" rc=0
+  resolve_playlist_dir "$url" || return $?
+  log "Downloading the playlist into: $PLAYLIST_DIR/"
+
+  local ytdlp_args=()
+  build_ytdlp_args ytdlp_args
+  debug "yt-dlp ${ytdlp_args[*]} $url"
+  run_ytdlp "${ytdlp_args[@]}" "$url" || rc=$?
+  # The list opened, but the videos may still hit the bot check. Only that is
+  # worth a second pass with cookies — the archive skips what already landed.
+  # A private or deleted entry is not: cookies won't bring it back.
+  if [ "$rc" -eq 1 ] && ytdlp_bot_check "$YTDLP_ERR" && adopt_browser_cookies; then
+    build_ytdlp_args ytdlp_args
+    debug "yt-dlp ${ytdlp_args[*]} $url"
+    rc=0
+    run_ytdlp "${ytdlp_args[@]}" "$url" || rc=$?
+  fi
+  case "$rc" in
+    0) return 0 ;;
+    2) return 2 ;;
+    *) return 1 ;;
+  esac
+}
+
+# After a playlist run that downloaded some videos but not all.
+playlist_failure_summary() {
+  local n=0
+  if [ -s "$YTDLP_ERR" ]; then
+    n=$(grep -c '^ERROR:' "$YTDLP_ERR" || true)
+  fi
+  if [ "${n:-0}" -gt 0 ]; then
+    warn "Playlist finished — $n video(s) failed (see above). Rerun the same command to retry them; downloaded videos are skipped."
+  else
+    warn "Playlist finished with errors (see above). Rerun the same command to retry; downloaded videos are skipped."
+  fi
+  log "Videos saved to $PLAYLIST_DIR/"
+}
+
 # --- Download logic --------------------------------------------------------
 
 # Returns 0 on success, 2 when yt-dlp rejected the options, 1 otherwise.
 try_ytdlp() {
   local url="$1"
   log "Trying yt-dlp..."
+
+  if is_youtube_playlist_url "$url"; then
+    local prc=0
+    try_ytdlp_playlist "$url" || prc=$?
+    return "$prc"
+  fi
 
   local ytdlp_args=()
   build_ytdlp_args ytdlp_args
@@ -719,9 +913,49 @@ main() {
     TMPFILES+=("$COOKIE_JAR")
   fi
 
+  # Watch Later & co. never work anonymously — YouTube just says the list
+  # doesn't exist. Use the default browser's session from the first request.
+  if is_youtube_playlist_url "$url" && is_personal_youtube_list "$url" \
+     && ! has_user_credentials; then
+    use_default_browser_cookies "Personal YouTube list — using" || true
+  fi
+
   # Dry-run mode: extract URLs without downloading
   if $DRY_RUN; then
     log "Dry-run mode: extracting URLs only"
+
+    # A playlist lists its videos (watch URLs), not stream URLs: -g would
+    # resolve every entry, one request each.
+    if is_youtube_playlist_url "$url"; then
+      # The jar is only for CDP's ready-to-run command, never reached here.
+      rm -f "$COOKIE_JAR"
+      local entries="" pauth=() prc=0
+      build_ytdlp_auth_args pauth
+      entries=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist \
+        --print url "${pauth[@]}" "$url" 2>/dev/null) || prc=$?
+      if [ "$prc" -ne 0 ] && [ "$prc" -ne 2 ] && adopt_browser_cookies; then
+        build_ytdlp_auth_args pauth
+        prc=0
+        entries=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist \
+          --print url "${pauth[@]}" "$url" 2>/dev/null) || prc=$?
+      fi
+      if [ "$prc" -eq 2 ]; then
+        tail -3 "$YTDLP_ERR" >&2
+        ytdlp_bad_options
+        exit 1
+      fi
+      if [ "$prc" -ne 0 ]; then
+        youtube_failure_hint
+        exit 1
+      fi
+      if [ -z "$entries" ]; then
+        err "This playlist is empty"
+        exit 1
+      fi
+      log "Videos in this playlist: $(printf '%s\n' "$entries" | grep -c .)"
+      printf '%s\n' "$entries"
+      exit 0
+    fi
 
     local ytdlp_urls="" auth=() rc=0
     build_ytdlp_auth_args auth
@@ -794,11 +1028,23 @@ main() {
   local rc=0
   try_ytdlp "$url" || rc=$?
   if [ "$rc" -eq 0 ]; then
-    ok "Download complete!"
+    if [ -n "$PLAYLIST_DIR" ]; then
+      ok "Playlist saved to $PLAYLIST_DIR/"
+    else
+      ok "Download complete!"
+    fi
     exit 0
   fi
   if [ "$rc" -eq 2 ]; then
     ytdlp_bad_options
+    exit 1
+  fi
+  # PLAYLIST_DIR is only set once yt-dlp opened the list, so the download did
+  # run: some videos failed, not the list. A private or deleted entry is not a
+  # sign-in problem; only the bot check deserves the hint on top.
+  if [ -n "$PLAYLIST_DIR" ]; then
+    if ytdlp_bot_check "$YTDLP_ERR"; then youtube_failure_hint; fi
+    playlist_failure_summary
     exit 1
   fi
   if is_youtube_url "$url"; then

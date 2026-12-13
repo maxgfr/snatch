@@ -428,6 +428,71 @@ trap "rm -f $FUNC_RESULTS" EXIT
 
   run_test "is_youtube_url matches watch URLs" "$(is_youtube_url "https://www.youtube.com/watch?v=x" && is_youtube_url "https://youtu.be/x" && is_youtube_url "https://m.youtube.com/shorts/x" && echo true || echo false)"
   run_test "is_youtube_url ignores other sites" "$(is_youtube_url "https://notyoutube.com/v" || is_youtube_url "https://site.test/?ref=youtube.com" && echo false || echo true)"
+  run_test "is_youtube_url accepts yt-dlp's :ytwatchlater keyword" "$(is_youtube_url ":ytwatchlater" && echo true || echo false)"
+
+  # --- YouTube playlists ---------------------------------------------------
+
+  run_test "is_youtube_playlist_url matches the Watch Later playlist" "$(is_youtube_playlist_url "https://www.youtube.com/playlist?list=WL" && echo true || echo false)"
+  run_test "is_youtube_playlist_url matches /feed/watch_later" "$(is_youtube_playlist_url "https://www.youtube.com/feed/watch_later" && echo true || echo false)"
+  run_test "is_youtube_playlist_url matches :ytwatchlater" "$(is_youtube_playlist_url ":ytwatchlater" && echo true || echo false)"
+  run_test "is_youtube_playlist_url matches a public PL list" "$(is_youtube_playlist_url "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI" && echo true || echo false)"
+  run_test "is_youtube_playlist_url leaves watch?v=x&list=WL a single video" "$(is_youtube_playlist_url "https://www.youtube.com/watch?v=x&list=WL" && echo false || echo true)"
+  run_test "is_youtube_playlist_url rejects a plain watch URL" "$(is_youtube_playlist_url "https://www.youtube.com/watch?v=x" && echo false || echo true)"
+  run_test "is_youtube_playlist_url rejects other sites" "$(is_youtube_playlist_url "https://site.test/playlist?list=WL" && echo false || echo true)"
+
+  run_test "is_personal_youtube_list matches WL" "$(is_personal_youtube_list "https://www.youtube.com/playlist?list=WL" && echo true || echo false)"
+  run_test "is_personal_youtube_list matches LL" "$(is_personal_youtube_list "https://www.youtube.com/playlist?list=LL" && echo true || echo false)"
+  run_test "is_personal_youtube_list matches /feed/watch_later" "$(is_personal_youtube_list "https://www.youtube.com/feed/watch_later" && echo true || echo false)"
+  run_test "is_personal_youtube_list matches :ytwatchlater" "$(is_personal_youtube_list ":ytwatchlater" && echo true || echo false)"
+  run_test "is_personal_youtube_list rejects a public PL list" "$(is_personal_youtube_list "https://www.youtube.com/playlist?list=PLxxxx" && echo false || echo true)"
+  run_test "is_personal_youtube_list needs the exact list id (WLx)" "$(is_personal_youtube_list "https://www.youtube.com/playlist?list=WLx" && echo false || echo true)"
+
+  YE=$(mktemp)
+  printf '%s\n' "ERROR: [youtube:tab] WL: YouTube said: The playlist does not exist." > "$YE"
+  run_test "ytdlp_wants_login spots a personal list read anonymously (YouTube)" \
+    "$(URL="https://www.youtube.com/playlist?list=WL"; ytdlp_wants_login "$YE" && echo true || echo false)"
+  run_test "ytdlp_wants_login takes the URL as an optional argument" \
+    "$(URL=""; ytdlp_wants_login "$YE" "https://www.youtube.com/playlist?list=WL" && echo true || echo false)"
+  run_test "ytdlp_wants_login ignores 'playlist does not exist' off YouTube" \
+    "$(URL="https://site.test/playlist"; ytdlp_wants_login "$YE" && echo false || echo true)"
+  run_test "ytdlp_bot_check ignores 'playlist does not exist'" \
+    "$(ytdlp_bot_check "$YE" && echo false || echo true)"
+  rm -f "$YE"
+  URL=""
+
+  run_test "sanitize_dirname replaces / and : and strips leading dots" \
+    "$([ "$(sanitize_dirname "..My/List: 2 ")" = "My_List_ 2" ] && echo true || echo false)"
+  run_test "sanitize_dirname falls back when nothing is left" \
+    "$([ "$(sanitize_dirname " .. ")" = "youtube-playlist" ] && echo true || echo false)"
+
+  OUTPUT="" QUALITY="" COOKIES="" COOKIE_BROWSER="" PLAYLIST_DIR=""
+  YTDLP_EXTRA=(--sleep-interval 0)
+  build_ytdlp_args _t
+  single=(--no-check-certificates --no-warnings --progress --concurrent-fragments 4
+    --retries 20 --fragment-retries 30 --retry-sleep "linear=1:5:1"
+    --retry-sleep "fragment:linear=1:5:1" --sleep-interval 0)
+  run_test "build_ytdlp_args is unchanged outside playlist mode" \
+    "$([ "${_t[*]}" = "${single[*]}" ] && [ ${#_t[@]} -eq ${#single[@]} ] && echo true || echo false)"
+
+  PLAYLIST_DIR="Watch later" OUTPUT="ignored"
+  build_ytdlp_args _t
+  args="${_t[*]}"
+  run_test "build_ytdlp_args (playlist) writes into PLAYLIST_DIR" \
+    "$(grep -qF -- "-o Watch later/%(playlist_index)03d - %(title).150B [%(id)s].%(ext)s" <<< "$args" && echo true || echo false)"
+  run_test "build_ytdlp_args (playlist) keeps an archive in the folder" \
+    "$(grep -qF -- "--download-archive Watch later/.snatch-archive" <<< "$args" && echo true || echo false)"
+  run_test "build_ytdlp_args (playlist) survives per-video errors and sleeps" \
+    "$(grep -qF -- "--no-abort-on-error" <<< "$args" && grep -qF -- "--sleep-requests 1 --sleep-interval 5 --max-sleep-interval 15" <<< "$args" && echo true || echo false)"
+  run_test "build_ytdlp_args (playlist) ignores -o as a filename" \
+    "$(grep -qF "ignored.%(ext)s" <<< "$args" && echo false || echo true)"
+  run_test "build_ytdlp_args (playlist) still puts forwarded options last" \
+    "$([ "${_t[${#_t[@]}-2]}" = "--sleep-interval" ] && [ "${_t[${#_t[@]}-1]}" = "0" ] && echo true || echo false)"
+  PLAYLIST_DIR="100% hits"
+  build_ytdlp_args _t
+  run_test "build_ytdlp_args (playlist) escapes % in the folder template only" \
+    "$(grep -qF -- "-o 100%% hits/" <<< "${_t[*]}" && grep -qF -- "--download-archive 100% hits/.snatch-archive" <<< "${_t[*]}" && echo true || echo false)"
+  # shellcheck disable=SC2034  # read by the sourced build_ytdlp_args
+  PLAYLIST_DIR="" OUTPUT="" YTDLP_EXTRA=()
 
   # --- plan helpers -------------------------------------------------------
   # These decide what identity the downloader presents to the CDN, so their

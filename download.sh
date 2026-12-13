@@ -41,8 +41,10 @@ PLAYLIST_DIR=""
 # its archive records from the list (InnerTube API, see extract_video_url.mjs).
 REMOVE_FROM_WL=false
 # Netscape cookie file the removal reads: -c when given, else a temp jar
-# yt-dlp dumps its cookies into (browser ones included) when the playlist
-# download exits. Allocated in main(), like PLAN_JSON.
+# exported fresh from the browser right before the removal (see
+# remove_archived_from_watch_later): Google rotates session cookies during a
+# long download, so a jar dumped when the download exits can already be
+# stale. Allocated in main(), like PLAN_JSON.
 WL_COOKIE_JAR=""
 
 # Extraction plan (JSON) + cookie jar produced by extract_video_url.mjs.
@@ -231,12 +233,6 @@ build_ytdlp_args() {
       --sleep-interval 5
       --max-sleep-interval 15
     )
-    # --remove-from-wl needs the cookies yt-dlp used: it dumps its whole jar
-    # (browser cookies included) into the --cookies file on exit. A -c file
-    # is already passed, and updated, by build_ytdlp_auth_args.
-    if [ -n "$WL_COOKIE_JAR" ] && [ -z "$COOKIES" ]; then
-      _arr+=(--cookies "$WL_COOKIE_JAR")
-    fi
   elif [ -n "$OUTPUT" ]; then
     _arr+=(-o "${OUTPUT}.%(ext)s")
   fi
@@ -586,6 +582,24 @@ archive_video_count() {
   printf '%s' "${n:-0}"
 }
 
+# refresh_watch_later_jar — export the current session into WL_COOKIE_JAR
+# right before the removal. Google rotates session cookies during a long
+# download, so a jar taken when the download started (or dumped when it
+# exited) can be stale and get a 302 from the Watch Later page. yt-dlp
+# rewrites its --cookies file on exit with every cookie it holds, the
+# --cookies-from-browser ones included. Opening the list (title only, stdout
+# discarded) also proves the session still works. Same auth args as every
+# other call; they come after our --cookies, so a --cookies the user
+# forwarded after -- would win (and be the file yt-dlp writes to).
+refresh_watch_later_jar() {
+  local auth=() rc=0
+  build_ytdlp_auth_args auth
+  run_ytdlp --cookies "$WL_COOKIE_JAR" --no-check-certificates --no-warnings \
+    --flat-playlist -I 0 -O "playlist:%(title)s" "${auth[@]}" "$URL" \
+    >/dev/null || rc=$?
+  return "$rc"
+}
+
 # remove_archived_from_watch_later — --remove-from-wl, after the playlist
 # download: remove every video recorded in PLAYLIST_DIR's archive from Watch
 # Later. Fails when any removal failed; the downloads stay either way.
@@ -595,6 +609,13 @@ remove_archived_from_watch_later() {
   if [ "$n" -eq 0 ]; then
     log "Watch Later left as is: no downloaded video to remove"
     return 0
+  fi
+  # A -c file is the user's own: used as-is. Otherwise take a fresh copy of
+  # the browser session now, not the one the download started with.
+  if [ -z "$COOKIES" ] && ! refresh_watch_later_jar; then
+    err "Couldn't read your current YouTube session to remove the downloaded videos from Watch Later"
+    warn "The videos are downloaded and kept in $PLAYLIST_DIR/ — rerun the same command to retry: downloaded videos are skipped."
+    return 1
   fi
   log "Removing the $n downloaded video(s) from Watch Later..."
   local out="" rc=0 removed=0
@@ -991,7 +1012,8 @@ main() {
     TMPFILES+=("$COOKIE_JAR")
   fi
 
-  # The cookies --remove-from-wl calls YouTube with. yt-dlp refuses an empty
+  # The cookies --remove-from-wl calls YouTube with, filled by
+  # refresh_watch_later_jar right before the removal. yt-dlp refuses an empty
   # --cookies file ("does not look like a Netscape format cookies file"), so
   # the jar starts with the Netscape header. chmod 600 first: it will hold the
   # whole browser session.

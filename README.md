@@ -167,9 +167,11 @@ know. If some videos failed, the ones that did download are still removed.
 
 - Watch Later only (`list=WL`, `/feed/watch_later`, `:ytwatchlater`); any
   other URL is refused before anything is downloaded.
-- It needs a signed-in session: the same cookies yt-dlp used for the download
-  (your default browser's, `-b`, or the file given with `-c`). snatch calls
-  YouTube's own API with them, no browser window involved.
+- It needs a signed-in session: the same browser as the download (your
+  default browser's, `-b`), read again right before the removal because
+  Google renews the session cookies during a long download; or the file given
+  with `-c`, used as-is. snatch calls YouTube's own API with them, no browser
+  window involved.
 - If the removal fails, the videos stay downloaded and snatch exits with an
   error. Rerun the same command: the archive skips what's already there and
   the removal is tried again.

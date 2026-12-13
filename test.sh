@@ -743,12 +743,12 @@ trap "rm -f $FUNC_RESULTS" EXIT
   without_jar=("${_t[@]}")
   WL_COOKIE_JAR="/tmp/wl jar.txt"
   build_ytdlp_args _t
-  run_test "build_ytdlp_args (playlist, --remove-from-wl) dumps cookies into the jar" \
-    "$(grep -qF -- "--cookies /tmp/wl jar.txt" <<< "${_t[*]}" && echo true || echo false)"
-  run_test "build_ytdlp_args (playlist, --remove-from-wl) keeps forwarded options last" \
-    "$([ "${_t[${#_t[@]}-2]}" = "--sleep-interval" ] && [ "${_t[${#_t[@]}-1]}" = "0" ] && grep -qF -- "--cookies /tmp/wl jar.txt --cookies-from-browser brave" <<< "${_t[*]}" && echo true || echo false)"
-  run_test "build_ytdlp_args (playlist) is unchanged without --remove-from-wl" \
-    "$([ $((${#_t[@]} - 2)) -eq ${#without_jar[@]} ] && ! grep -qF -- "--cookies " <<< "${without_jar[*]}" && echo true || echo false)"
+  # The jar is refreshed right before the removal: the download must neither
+  # read nor write it (a jar dumped after a long download is stale).
+  run_test "build_ytdlp_args (playlist, --remove-from-wl) never passes the jar to the download" \
+    "$(! grep -qF -- "--cookies " <<< "${_t[*]}" && echo true || echo false)"
+  run_test "build_ytdlp_args (playlist) is the same with or without --remove-from-wl" \
+    "$([ "${_t[*]}" = "${without_jar[*]}" ] && [ ${#_t[@]} -eq ${#without_jar[@]} ] && echo true || echo false)"
   COOKIES="user.txt" WL_COOKIE_JAR="user.txt"
   build_ytdlp_args _t
   run_test "build_ytdlp_args (playlist, --remove-from-wl) passes a -c file only once" \
@@ -779,14 +779,57 @@ appendFileSync(process.env.FAKE_LOG, process.argv.slice(2).join('|') + '\n');
 if (process.env.FAKE_IDS) process.stdout.write(process.env.FAKE_IDS.split(',').join('\n') + '\n');
 process.exitCode = Number(process.env.FAKE_RC || 0);
 FAKEEOF
+  # A stand-in yt-dlp on PATH for the jar refresh: logs one line per call
+  # (arguments joined by |), exits FAKE_YTDLP_RC. Never reaches YouTube.
+  mkdir -p "$WLDIR/bin"
+  cat > "$WLDIR/bin/yt-dlp" <<'FAKEEOF'
+#!/usr/bin/env bash
+(IFS='|'; printf '%s\n' "$*") >> "$FAKE_YTDLP_LOG"
+echo "Watch later"
+exit "${FAKE_YTDLP_RC:-0}"
+FAKEEOF
+  chmod +x "$WLDIR/bin/yt-dlp"
+  REAL_PATH="$PATH" REAL_YTDLP_ERR="$YTDLP_ERR"
+  export PATH="$WLDIR/bin:$PATH" FAKE_YTDLP_LOG="$WLDIR/ytdlp-calls"
   REAL_EXTRACT_SCRIPT="$EXTRACT_SCRIPT"
   EXTRACT_SCRIPT="$WLDIR/fake.mjs" PLAYLIST_DIR="$WLDIR" WL_COOKIE_JAR="$WLDIR/jar.txt"
+  URL="https://www.youtube.com/playlist?list=WL" COOKIES="" COOKIE_BROWSER="brave" YTDLP_ERR=""
   export FAKE_LOG="$WLDIR/calls"
   FAKE_IDS="aaaaaaaaaaa,bbbbbbbbbbb" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
   run_test "remove_archived_from_watch_later succeeds when every removal did" "$([ "$rmrc" -eq 0 ] && echo true || echo false)"
   run_test "remove_archived_from_watch_later passes --remove-from-wl <jar> <archive>" \
     "$([ "$(head -1 "$FAKE_LOG")" = "--remove-from-wl|$WLDIR/jar.txt|$WLDIR/.snatch-archive" ] && echo true || echo false)"
   run_test "remove_archived_from_watch_later reports the removed count" "$(grep -q "Removed 2 video(s) from Watch Later" "$WLDIR/out" && echo true || echo false)"
+  ytcall=$(head -1 "$FAKE_YTDLP_LOG")
+  run_test "remove_archived_from_watch_later refreshes the jar once, before the removal" \
+    "$([ "$(grep -c . "$FAKE_YTDLP_LOG")" -eq 1 ] && echo true || echo false)"
+  run_test "the jar refresh writes into the jar (--cookies <jar>)" \
+    "$(grep -qF -- "|--cookies|$WLDIR/jar.txt|" <<< "|$ytcall|" && echo true || echo false)"
+  run_test "the jar refresh reads the browser session (--cookies-from-browser)" \
+    "$(grep -qF -- "|--cookies-from-browser|brave|" <<< "|$ytcall|" && echo true || echo false)"
+  run_test "the jar refresh only opens the list (flat, no entry) on the URL" \
+    "$(grep -qF -- "|--flat-playlist|-I|0|" <<< "|$ytcall|" && grep -qF -- "|https://www.youtube.com/playlist?list=WL|" <<< "|$ytcall|" && echo true || echo false)"
+  run_test "the jar refresh keeps yt-dlp's stdout out of the run's output" \
+    "$(! grep -q "^Watch later$" "$WLDIR/out" && echo true || echo false)"
+  YTDLP_EXTRA=(--cookies user-forwarded.txt)
+  : > "$FAKE_YTDLP_LOG"
+  FAKE_IDS="" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 || true
+  run_test "the jar refresh puts forwarded options after its --cookies (they win)" \
+    "$(grep -qE -- "--cookies\|$WLDIR/jar.txt\|.*\|--cookies\|user-forwarded.txt\|" <<< "$(head -1 "$FAKE_YTDLP_LOG")|" && echo true || echo false)"
+  YTDLP_EXTRA=()
+  : > "$FAKE_LOG"; : > "$FAKE_YTDLP_LOG"
+  FAKE_YTDLP_RC=1 FAKE_IDS="aaaaaaaaaaa" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
+  run_test "remove_archived_from_watch_later fails when the jar refresh fails" "$([ "$rmrc" -eq 1 ] && echo true || echo false)"
+  run_test "a failed jar refresh never calls the removal API" "$([ ! -s "$FAKE_LOG" ] && echo true || echo false)"
+  run_test "a failed jar refresh says why and that the downloads are kept" \
+    "$(grep -q "current YouTube session" "$WLDIR/out" && grep -q "kept in $WLDIR/" "$WLDIR/out" && echo true || echo false)"
+  COOKIES="$WLDIR/user-jar.txt" WL_COOKIE_JAR="$WLDIR/user-jar.txt"
+  : > "$FAKE_LOG"; : > "$FAKE_YTDLP_LOG"
+  FAKE_YTDLP_RC=1 FAKE_IDS="aaaaaaaaaaa" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
+  run_test "remove_archived_from_watch_later uses a -c file as-is (no refresh)" \
+    "$([ "$rmrc" -eq 0 ] && [ ! -s "$FAKE_YTDLP_LOG" ] && [ "$(head -1 "$FAKE_LOG")" = "--remove-from-wl|$WLDIR/user-jar.txt|$WLDIR/.snatch-archive" ] && echo true || echo false)"
+  COOKIES="" WL_COOKIE_JAR="$WLDIR/jar.txt"
+  : > "$FAKE_LOG"
   FAKE_IDS="aaaaaaaaaaa" FAKE_RC=1 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
   run_test "remove_archived_from_watch_later fails when a removal failed" "$([ "$rmrc" -eq 1 ] && echo true || echo false)"
   run_test "remove_archived_from_watch_later says the downloads are kept" "$(grep -q "removed 1" "$WLDIR/out" && grep -q "kept in $WLDIR/" "$WLDIR/out" && echo true || echo false)"
@@ -794,8 +837,10 @@ FAKEEOF
   FAKE_RC=1 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
   run_test "remove_archived_from_watch_later skips the API with an empty archive" "$([ "$rmrc" -eq 0 ] && [ ! -s "$FAKE_LOG" ] && echo true || echo false)"
   # shellcheck disable=SC2034  # read by the sourced functions
-  EXTRACT_SCRIPT="$REAL_EXTRACT_SCRIPT" PLAYLIST_DIR="" WL_COOKIE_JAR=""
-  unset FAKE_LOG
+  EXTRACT_SCRIPT="$REAL_EXTRACT_SCRIPT" PLAYLIST_DIR="" WL_COOKIE_JAR="" \
+    URL="" COOKIES="" COOKIE_BROWSER="" YTDLP_ERR="$REAL_YTDLP_ERR"
+  export PATH="$REAL_PATH"
+  unset FAKE_LOG FAKE_YTDLP_LOG
   rm -rf "$WLDIR"
 
   # --- plan helpers -------------------------------------------------------

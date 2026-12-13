@@ -37,6 +37,13 @@ YTDLP_ERR=""
 # once yt-dlp has proven it can open the list; empty for everything else, which
 # keeps build_ytdlp_args in single-video mode.
 PLAYLIST_DIR=""
+# --remove-from-wl: once a Watch Later download is done, remove the videos
+# its archive records from the list (InnerTube API, see extract_video_url.mjs).
+REMOVE_FROM_WL=false
+# Netscape cookie file the removal reads: -c when given, else a temp jar
+# yt-dlp dumps its cookies into (browser ones included) when the playlist
+# download exits. Allocated in main(), like PLAN_JSON.
+WL_COOKIE_JAR=""
 
 # Extraction plan (JSON) + cookie jar produced by extract_video_url.mjs.
 # We allocate both here rather than letting the extractor mktemp them, so the
@@ -89,6 +96,8 @@ Options:
                         fallbacks when the default server is dead)
   -i, --interactive     Try every server and prompt for which URL to use
                         (implies -a)
+  --remove-from-wl      After downloading your Watch Later list, remove the
+                        downloaded videos from it (needs a signed-in session)
   -d, --verbose         Enable verbose/debug output
   -h, --help            Show this help
   -v, --version         Show version
@@ -105,6 +114,7 @@ Examples:
   snatch 'https://youtube.com/watch?v=...' -- --embed-subs --sub-langs fr
   snatch -i 'https://streamer.com/episode'   # pick a server interactively
   snatch 'https://www.youtube.com/playlist?list=WL'   # your Watch Later list
+  snatch --remove-from-wl 'https://www.youtube.com/playlist?list=WL'
 
 Playlists go into a folder, with your default browser's cookies for personal
 lists (Watch Later, Liked, :ytwatchlater, ...). Rerun the same command to
@@ -138,6 +148,7 @@ parse_args() {
       -a|--all-servers) ALL_SERVERS=true; shift ;;
       -i|--interactive) INTERACTIVE=true; ALL_SERVERS=true; shift ;;
       -d|--verbose) VERBOSE=true; shift ;;
+      --remove-from-wl) REMOVE_FROM_WL=true; shift ;;
       --) shift; YTDLP_EXTRA+=("$@"); break ;;
       -*)
         # Not ours: hand it to yt-dlp. We can't know whether it takes a
@@ -154,6 +165,12 @@ parse_args() {
   done
   if [[ -z "$URL" ]]; then
     err "Missing URL. Run 'snatch --help' for usage."
+    exit 1
+  fi
+  # Refused before any request: removing from a list that isn't Watch Later
+  # is never what was meant.
+  if $REMOVE_FROM_WL && ! is_watch_later_url "$URL"; then
+    err "--remove-from-wl only works on your Watch Later list (https://www.youtube.com/playlist?list=WL, :ytwatchlater)"
     exit 1
   fi
 }
@@ -214,6 +231,12 @@ build_ytdlp_args() {
       --sleep-interval 5
       --max-sleep-interval 15
     )
+    # --remove-from-wl needs the cookies yt-dlp used: it dumps its whole jar
+    # (browser cookies included) into the --cookies file on exit. A -c file
+    # is already passed, and updated, by build_ytdlp_auth_args.
+    if [ -n "$WL_COOKIE_JAR" ] && [ -z "$COOKIES" ]; then
+      _arr+=(--cookies "$WL_COOKIE_JAR")
+    fi
   elif [ -n "$OUTPUT" ]; then
     _arr+=(-o "${OUTPUT}.%(ext)s")
   fi
@@ -277,6 +300,15 @@ is_personal_youtube_list() {
     return 0
   fi
   grep -qiE '^([a-z]+://)?[^/?#]*/feed/(watch_later|history|liked|playlists|subscriptions)([/?#]|$)' <<< "$1"
+}
+
+# Your Watch Later list as a whole: list=WL (exact id), /feed/watch_later or
+# :ytwatchlater. `watch?v=x&list=WL` is one video, not the list.
+is_watch_later_url() {
+  grep -qiE '^:ytwatchlater$' <<< "$1" && return 0
+  is_youtube_playlist_url "$1" || return 1
+  grep -qE '[?&]list=WL([&#]|$)' <<< "$1" && return 0
+  grep -qiE '^([a-z]+://)?[^/?#]*/feed/watch_later([/?#]|$)' <<< "$1"
 }
 
 # yt-dlp's wording for YouTube's "not a bot" check — the IP needs a signed-in
@@ -460,6 +492,17 @@ sanitize_dirname() {
   printf '%s' "$s"
 }
 
+# playlist_dir_name <title> — the folder a playlist goes into: -o when given,
+# else its sanitized title (first line only: a forwarded --print could add
+# more).
+playlist_dir_name() {
+  if [ -n "$OUTPUT" ]; then
+    printf '%s' "$OUTPUT"
+  else
+    sanitize_dirname "${1%%$'\n'*}"
+  fi
+}
+
 # resolve_playlist_dir <url> — set PLAYLIST_DIR: -o when given, else the
 # playlist's title. Reading the title is also the auth probe: when it fails
 # for want of a signed-in session, retry once with the default browser's
@@ -481,12 +524,7 @@ resolve_playlist_dir() {
   if [ "$rc" -ne 0 ]; then return 1; fi
 
   local dir
-  if [ -n "$OUTPUT" ]; then
-    dir="$OUTPUT"
-  else
-    # First line only: a forwarded --print could add more.
-    dir=$(sanitize_dirname "${title%%$'\n'*}")
-  fi
+  dir=$(playlist_dir_name "$title")
   # Created up front so the archive always has a home.
   if ! mkdir -p -- "$dir"; then
     err "Couldn't create the folder: $dir"
@@ -536,6 +574,46 @@ playlist_failure_summary() {
     warn "Playlist finished with errors (see above). Rerun the same command to retry; downloaded videos are skipped."
   fi
   log "Videos saved to $PLAYLIST_DIR/"
+}
+
+# archive_video_count <archive> — YouTube videos a download archive records
+# (`youtube <id>` lines, the ones --remove-from-wl acts on). 0 without one.
+archive_video_count() {
+  local n=0
+  if [ -f "$1" ]; then
+    n=$(grep -cE '^[[:space:]]*youtube[[:space:]]+[A-Za-z0-9_-]+[[:space:]]*$' "$1" || true)
+  fi
+  printf '%s' "${n:-0}"
+}
+
+# remove_archived_from_watch_later — --remove-from-wl, after the playlist
+# download: remove every video recorded in PLAYLIST_DIR's archive from Watch
+# Later. Fails when any removal failed; the downloads stay either way.
+remove_archived_from_watch_later() {
+  local archive="$PLAYLIST_DIR/.snatch-archive" n
+  n=$(archive_video_count "$archive")
+  if [ "$n" -eq 0 ]; then
+    log "Watch Later left as is: no downloaded video to remove"
+    return 0
+  fi
+  log "Removing the $n downloaded video(s) from Watch Later..."
+  local out="" rc=0 removed=0
+  out=$(SNATCH_VERBOSE="$($VERBOSE && echo 1 || echo 0)" \
+    node "$EXTRACT_SCRIPT" --remove-from-wl "$WL_COOKIE_JAR" "$archive") || rc=$?
+  if [ -n "$out" ]; then
+    removed=$(grep -c . <<< "$out" || true)
+  fi
+  if [ "$rc" -ne 0 ]; then
+    err "Couldn't remove every downloaded video from Watch Later (removed ${removed})"
+    warn "The videos are downloaded and kept in $PLAYLIST_DIR/ — rerun the same command to retry: downloaded videos are skipped."
+    return 1
+  fi
+  if [ "$removed" -gt 0 ]; then
+    ok "Removed $removed video(s) from Watch Later"
+  else
+    log "Watch Later already had none of the downloaded videos"
+  fi
+  return 0
 }
 
 # --- Download logic --------------------------------------------------------
@@ -913,6 +991,21 @@ main() {
     TMPFILES+=("$COOKIE_JAR")
   fi
 
+  # The cookies --remove-from-wl calls YouTube with. yt-dlp refuses an empty
+  # --cookies file ("does not look like a Netscape format cookies file"), so
+  # the jar starts with the Netscape header. chmod 600 first: it will hold the
+  # whole browser session.
+  if $REMOVE_FROM_WL && ! $DRY_RUN; then
+    if [ -n "$COOKIES" ]; then
+      WL_COOKIE_JAR="$COOKIES"
+    else
+      WL_COOKIE_JAR=$(mktemp)
+      TMPFILES+=("$WL_COOKIE_JAR")
+      chmod 600 "$WL_COOKIE_JAR"
+      printf '# Netscape HTTP Cookie File\n' > "$WL_COOKIE_JAR"
+    fi
+  fi
+
   # Watch Later & co. never work anonymously — YouTube just says the list
   # doesn't exist. Use the default browser's session from the first request.
   if is_youtube_playlist_url "$url" && is_personal_youtube_list "$url" \
@@ -929,15 +1022,24 @@ main() {
     if is_youtube_playlist_url "$url"; then
       # The jar is only for CDP's ready-to-run command, never reached here.
       rm -f "$COOKIE_JAR"
-      local entries="" pauth=() prc=0
+      local entries="" pauth=() prc=0 tprint=() tmark="snatch-playlist-title:"
+      # --remove-from-wl reads the archive in the playlist's folder, named
+      # after its title: print it too, tagged, rather than ask a second time.
+      if $REMOVE_FROM_WL; then tprint=(--print "playlist:${tmark}%(title)s"); fi
       build_ytdlp_auth_args pauth
       entries=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist \
-        --print url "${pauth[@]}" "$url" 2>/dev/null) || prc=$?
+        --print url "${tprint[@]}" "${pauth[@]}" "$url" 2>/dev/null) || prc=$?
       if [ "$prc" -ne 0 ] && [ "$prc" -ne 2 ] && adopt_browser_cookies; then
         build_ytdlp_auth_args pauth
         prc=0
         entries=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist \
-          --print url "${pauth[@]}" "$url" 2>/dev/null) || prc=$?
+          --print url "${tprint[@]}" "${pauth[@]}" "$url" 2>/dev/null) || prc=$?
+      fi
+      local ptitle=""
+      if $REMOVE_FROM_WL; then
+        ptitle=$(grep -m1 "^$tmark" <<< "$entries" || true)
+        ptitle="${ptitle#"$tmark"}"
+        entries=$(grep -v "^$tmark" <<< "$entries" || true)
       fi
       if [ "$prc" -eq 2 ]; then
         tail -3 "$YTDLP_ERR" >&2
@@ -954,6 +1056,12 @@ main() {
       fi
       log "Videos in this playlist: $(printf '%s\n' "$entries" | grep -c .)"
       printf '%s\n' "$entries"
+      # Never calls the API in dry-run: only says what a real run would do.
+      if $REMOVE_FROM_WL; then
+        local wl_archive
+        wl_archive="$(playlist_dir_name "$ptitle")/.snatch-archive"
+        log "Would remove $(archive_video_count "$wl_archive") archived video(s) from Watch Later ($wl_archive) after the download"
+      fi
       exit 0
     fi
 
@@ -1030,6 +1138,11 @@ main() {
   if [ "$rc" -eq 0 ]; then
     if [ -n "$PLAYLIST_DIR" ]; then
       ok "Playlist saved to $PLAYLIST_DIR/"
+      # The download worked; a failed removal still fails the run, so a
+      # script can tell Watch Later wasn't cleaned up.
+      if $REMOVE_FROM_WL && ! remove_archived_from_watch_later; then
+        exit 1
+      fi
     else
       ok "Download complete!"
     fi
@@ -1045,6 +1158,8 @@ main() {
   if [ -n "$PLAYLIST_DIR" ]; then
     if ytdlp_bot_check "$YTDLP_ERR"; then youtube_failure_hint; fi
     playlist_failure_summary
+    # What the archive records did download: those can go.
+    if $REMOVE_FROM_WL; then remove_archived_from_watch_later || true; fi
     exit 1
   fi
   if is_youtube_url "$url"; then

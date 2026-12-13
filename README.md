@@ -37,6 +37,7 @@ Options:
 -n, --dry-run         Extract video URLs without downloading
 -a, --all-servers     Try every server on streaming sites
 -i, --interactive     Try every server and prompt for which URL to use
+--remove-from-wl      After downloading Watch Later, remove the downloaded videos from it
 -d, --verbose         Enable verbose/debug output
 -h, --help            Show this help
 -v, --version         Show version
@@ -151,6 +152,30 @@ snatch -o music 'https://www.youtube.com/playlist?list=PL...'
   --max-sleep-interval 0 --sleep-requests 0`. Set both intervals together:
   yt-dlp refuses a `--sleep-interval` above the max (15 s by default here).
 - `snatch -n '<playlist>'` lists the videos' watch URLs without downloading.
+
+### Emptying Watch Later as you go: `--remove-from-wl`
+
+```bash
+snatch --remove-from-wl 'https://www.youtube.com/playlist?list=WL'
+```
+
+Opt-in. Once the download is over, snatch removes from your Watch Later list
+every video recorded in the folder's download archive (`.snatch-archive`):
+what downloaded, in this run or an earlier one. Nothing else is touched: a
+video that failed stays in the list, and so do the ones the archive doesn't
+know. If some videos failed, the ones that did download are still removed.
+
+- Watch Later only (`list=WL`, `/feed/watch_later`, `:ytwatchlater`); any
+  other URL is refused before anything is downloaded.
+- It needs a signed-in session: the same cookies yt-dlp used for the download
+  (your default browser's, `-b`, or the file given with `-c`). snatch calls
+  YouTube's own API with them, no browser window involved.
+- If the removal fails, the videos stay downloaded and snatch exits with an
+  error. Rerun the same command: the archive skips what's already there and
+  the removal is tried again.
+- With `-n`, snatch only says how many archived videos it would remove.
+- Only the first page of the list (about 100 videos) is read to check what's
+  in it. Archived videos further down are still removed.
 
 `watch?v=…&list=…` URLs (a video opened from a playlist) are left to yt-dlp as
 before.

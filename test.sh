@@ -271,6 +271,221 @@ assert_output "render args emits 8 NUL-terminated arguments" "^8$" echo "$NARGS"
 
 rm -f "$PLAN_FIXTURE" "$PLAN_FIXTURE.cmd"
 
+# --- Watch Later removal: the node mode ------------------------------------
+# `--remove-from-wl` runs against a fake YouTube on 127.0.0.1 (SNATCH_YT_BASE
+# only accepts loopback). The harness serves a list page, answers
+# edit_playlist, and records every request so the Cookie and Authorization
+# headers can be checked here — the SAPISIDHASH is recomputed with shasum.
+
+echo ""
+echo "-- watch later removal (node mode) --"
+
+WL_TMP=$(mktemp -d)
+WL_ORIGIN="https://www.youtube.com"
+
+cat > "$WL_TMP/harness.mjs" <<'HARNESSEOF'
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+
+const [script, jar, archive, page, scenario, outDir] = process.argv.slice(2);
+const requests = [];
+const server = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => { body += c; });
+  req.on('end', () => {
+    requests.push({ method: req.method, url: req.url, headers: req.headers, body });
+    if (req.method === 'GET') {
+      if (scenario === 'redirect') {
+        res.writeHead(302, { location: 'http://127.0.0.1:1/ServiceLogin' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(readFileSync(page));
+      return;
+    }
+    if (scenario === 'refuse') {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end('{"error":{"code":400,"message":"Precondition check failed."}}');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"status":"STATUS_SUCCEEDED"}');
+  });
+});
+server.listen(0, '127.0.0.1', () => {
+  const { port } = server.address();
+  const child = spawn(process.execPath, [script, '--remove-from-wl', jar, archive], {
+    env: { ...process.env, SNATCH_YT_BASE: `http://127.0.0.1:${port}`, SNATCH_VERBOSE: '1' },
+  });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { err += d; });
+  child.on('close', (code) => {
+    writeFileSync(`${outDir}/stdout`, out);
+    writeFileSync(`${outDir}/stderr`, err);
+    writeFileSync(`${outDir}/rc`, String(code));
+    writeFileSync(`${outDir}/requests.json`, JSON.stringify(requests));
+    server.close();
+  });
+});
+HARNESSEOF
+
+# wl_run <name> <jar> <archive> <page> [scenario] — results in $WL_TMP/<name>/
+wl_run() {
+  mkdir -p "$WL_TMP/$1"
+  node "$WL_TMP/harness.mjs" ./extract_video_url.mjs "$2" "$3" "$4" "${5:-ok}" "$WL_TMP/$1"
+}
+# wl_req <name> <js expression over r = recorded requests>
+wl_req() {
+  node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+const v = new Function("r", "return (" + process.argv[2] + ")")(r);
+console.log(typeof v === "string" ? v : JSON.stringify(v));' "$WL_TMP/$1/requests.json" "$2"
+}
+# wl_page <file> <ytcfg json> <continuation: yes|no> <video ids...>
+wl_page() {
+  local file="$1" cfg="$2" more="$3" items="" id
+  shift 3
+  # Braces and an escaped quote inside a title: the ytInitialData reader
+  # must match braces outside strings only.
+  for id in "$@"; do
+    items+="{\"playlistVideoRenderer\":{\"videoId\":\"$id\",\"title\":{\"runs\":[{\"text\":\"a } tricky \\\" {title\"}]}}},"
+  done
+  if [ "$more" = yes ]; then
+    items+='{"continuationItemRenderer":{"continuationEndpoint":{}}},'
+  fi
+  printf '<html><script>ytcfg.set({"CLIENT_CANARY_STATE":"none"});</script><script>ytcfg.set(%s);</script><script>var ytInitialData = {"responseContext":{},"contents":{"playlistVideoListRenderer":{"contents":[%s]}}};</script></html>\n' \
+    "$cfg" "${items%,}" > "$file"
+}
+# sid_hash <hash input> — what SAPISIDHASH should carry, computed by shasum.
+sid_hash() { printf '%s' "$1" | shasum -a 1 | cut -d' ' -f1; }
+
+# Every cookie value contains "secret": none may ever reach stdout or stderr.
+printf '%s\n' \
+  '# Netscape HTTP Cookie File' \
+  $'.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsapisid-secret' \
+  $'.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PAPISID\tone-secret' \
+  $'.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PAPISID\tthree-secret' \
+  $'#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tlogin-secret' \
+  $'.youtube.com\tTRUE\t/\tTRUE\t1\tEXPIRED\texpired-secret' \
+  $'.google.com\tTRUE\t/\tTRUE\t0\tSID\tgoogle-secret' > "$WL_TMP/jar.txt"
+printf '%s\n' '# Netscape HTTP Cookie File' \
+  $'.youtube.com\tTRUE\t/\tFALSE\t0\tPREF\tf6=40000000' > "$WL_TMP/anon.txt"
+printf '%s\n' 'youtube vidAAAAAAAA' 'youtube vidBBBBBBBB' 'youtube vidCCCCCCCC' 'vimeo 12345' > "$WL_TMP/archive"
+
+CFG_BASE='"INNERTUBE_CLIENT_VERSION":"2.20261201.00.00","LOGGED_IN":true,"VISITOR_DATA":"visitor123","INNERTUBE_CONTEXT":{"client":{"clientName":"WEB","clientVersion":"2.20261201.00.00","hl":"fr"}}'
+wl_page "$WL_TMP/delegated.html" "{$CFG_BASE,\"DATASYNC_ID\":\"pageid42||usersess\",\"SESSION_INDEX\":\"2\"}" no \
+  vidAAAAAAAA vidBBBBBBBB vidXXXXXXXX
+wl_page "$WL_TMP/primary.html" "{$CFG_BASE,\"DATASYNC_ID\":\"usersess||\"}" no vidAAAAAAAA
+wl_page "$WL_TMP/nosync.html" "{$CFG_BASE}" no vidBBBBBBBB
+wl_page "$WL_TMP/loggedout.html" '{"INNERTUBE_CLIENT_VERSION":"2.20261201.00.00","LOGGED_IN":false}' no vidAAAAAAAA
+
+# Delegated account: DATASYNC_ID "pageid42||usersess".
+wl_run delegated "$WL_TMP/jar.txt" "$WL_TMP/archive" "$WL_TMP/delegated.html"
+assert_output "remove-from-wl exits 0 when YouTube accepts" "^0$" cat "$WL_TMP/delegated/rc"
+assert_output "remove-from-wl prints the removed ids, archived AND listed only" "^vidAAAAAAAA,vidBBBBBBBB$" \
+  bash -c "paste -sd, '$WL_TMP/delegated/stdout'"
+assert_output "remove-from-wl makes one GET then one POST" '^\["GET","POST"\]$' wl_req delegated 'r.map((x) => x.method)'
+assert_output "remove-from-wl reads the Watch Later page" '^/playlist\?list=WL$' wl_req delegated 'r[0].url'
+assert_output "remove-from-wl posts to browse/edit_playlist" '^/youtubei/v1/browse/edit_playlist\?prettyPrint=false$' wl_req delegated 'r[1].url'
+assert_output "remove-from-wl sends youtube.com cookies, HttpOnly ones included" '^yes$' \
+  wl_req delegated '["SAPISID=sapisid-secret", "LOGIN_INFO=login-secret"].every((c) => r[0].headers.cookie.split("; ").includes(c)) ? "yes" : "no"'
+assert_output "remove-from-wl leaves out other domains and expired cookies" '^yes$' \
+  wl_req delegated '!/google-secret|expired-secret/.test(r[0].headers.cookie + r[1].headers.cookie) ? "yes" : "no"'
+assert_output "remove-from-wl removes by video id from WL" \
+  '^\{"playlistId":"WL","actions":\[\{"action":"ACTION_REMOVE_VIDEO_BY_VIDEO_ID","removedVideoId":"vidAAAAAAAA"\},\{"action":"ACTION_REMOVE_VIDEO_BY_VIDEO_ID","removedVideoId":"vidBBBBBBBB"\}\]\}$' \
+  wl_req delegated '(({ playlistId, actions }) => ({ playlistId, actions }))(JSON.parse(r[1].body))'
+assert_output "remove-from-wl sends the WEB client in English" '^WEB 2.20261201.00.00 en$' \
+  wl_req delegated '(({ clientName, clientVersion, hl }) => [clientName, clientVersion, hl].join(" "))(JSON.parse(r[1].body).context.client)'
+assert_output "remove-from-wl sends InnerTube's headers" \
+  '^https://www.youtube.com https://www.youtube.com 1 2.20261201.00.00 2 pageid42 visitor123 true application/json$' \
+  wl_req delegated '["origin", "x-origin", "x-youtube-client-name", "x-youtube-client-version", "x-goog-authuser", "x-goog-pageid", "x-goog-visitor-id", "x-youtube-bootstrap-logged-in", "content-type"].map((h) => r[1].headers[h]).join(" ")'
+
+WL_AUTH=$(wl_req delegated 'r[1].headers.authorization')
+read -r s1 v1 s2 v2 s3 v3 <<< "$WL_AUTH"
+WL_TS="${v1%%_*}"
+assert_output "SAPISIDHASH uses all three schemes, in yt-dlp's order" "^SAPISIDHASH SAPISID1PHASH SAPISID3PHASH$" \
+  echo "$s1 $s2 $s3"
+assert_output "SAPISIDHASH hashes '<user session> <ts> <SAPISID> <origin>' and ends in _u" "^ok$" \
+  bash -c "[ '$v1' = '${WL_TS}_$(sid_hash "usersess $WL_TS sapisid-secret $WL_ORIGIN")_u' ] && echo ok"
+assert_output "SAPISID1PHASH hashes __Secure-1PAPISID" "^ok$" \
+  bash -c "[ '$v2' = '${WL_TS}_$(sid_hash "usersess $WL_TS one-secret $WL_ORIGIN")_u' ] && echo ok"
+assert_output "SAPISID3PHASH hashes __Secure-3PAPISID" "^ok$" \
+  bash -c "[ '$v3' = '${WL_TS}_$(sid_hash "usersess $WL_TS three-secret $WL_ORIGIN")_u' ] && echo ok"
+
+# Primary account: DATASYNC_ID "usersess||" — user session id, no page id.
+wl_run primary "$WL_TMP/jar.txt" "$WL_TMP/archive" "$WL_TMP/primary.html"
+read -r _ v1 _ <<< "$(wl_req primary 'r[1].headers.authorization')"
+WL_TS="${v1%%_*}"
+assert_output "SAPISIDHASH reads 'user||' as the user session id" "^ok$" \
+  bash -c "[ '$v1' = '${WL_TS}_$(sid_hash "usersess $WL_TS sapisid-secret $WL_ORIGIN")_u' ] && echo ok"
+assert_output "remove-from-wl sends no X-Goog-PageId for a primary account" "^none 0$" \
+  wl_req primary '(r[1].headers["x-goog-pageid"] || "none") + " " + r[1].headers["x-goog-authuser"]'
+
+# No DATASYNC_ID: plain "<ts>_<sha1(ts sid origin)>".
+wl_run nosync "$WL_TMP/jar.txt" "$WL_TMP/archive" "$WL_TMP/nosync.html"
+read -r _ v1 _ <<< "$(wl_req nosync 'r[1].headers.authorization')"
+WL_TS="${v1%%_*}"
+assert_output "SAPISIDHASH without a user session id has no _u part" "^ok$" \
+  bash -c "[ '$v1' = '${WL_TS}_$(sid_hash "$WL_TS sapisid-secret $WL_ORIGIN")' ] && echo ok"
+
+# Past the first page (continuation), archived ids the page doesn't show are
+# still attempted; batches hold 25 videos.
+mapfile -t WL_MANY < <(for i in $(seq -w 1 30); do echo "vid${i}xxxxxx"; done)
+wl_page "$WL_TMP/long.html" "{$CFG_BASE}" yes "${WL_MANY[@]}"
+{ printf 'youtube %s\n' "${WL_MANY[@]}"; echo 'youtube vidZZZZZZZZ'; } > "$WL_TMP/long-archive"
+wl_run long "$WL_TMP/jar.txt" "$WL_TMP/long-archive" "$WL_TMP/long.html"
+assert_output "remove-from-wl batches 31 removals as 25 + 6" '^\[25,6\]$' \
+  wl_req long 'r.filter((x) => x.method === "POST").map((x) => JSON.parse(x.body).actions.length)'
+assert_output "remove-from-wl attempts an archived id beyond the first page" '^vidZZZZZZZZ$' \
+  wl_req long 'JSON.parse(r[2].body).actions.at(-1).removedVideoId'
+assert_output "remove-from-wl prints every removed id" "^31$" bash -c "grep -c . '$WL_TMP/long/stdout'"
+
+# Failures.
+wl_run refuse "$WL_TMP/jar.txt" "$WL_TMP/archive" "$WL_TMP/delegated.html" refuse
+assert_output "remove-from-wl exits 1 when YouTube refuses" "^1$" cat "$WL_TMP/refuse/rc"
+assert_output "remove-from-wl reports the HTTP status and a body excerpt" "WL_ERROR: .*HTTP 400.*Precondition check failed" \
+  cat "$WL_TMP/refuse/stderr"
+assert_output "remove-from-wl prints no id when nothing was removed" "^0$" bash -c "grep -c . '$WL_TMP/refuse/stdout' || true"
+
+wl_run anon "$WL_TMP/anon.txt" "$WL_TMP/archive" "$WL_TMP/delegated.html"
+assert_output "remove-from-wl exits 1 without a signed-in session" "^1$" cat "$WL_TMP/anon/rc"
+assert_output "remove-from-wl says the session isn't signed in" "no signed-in YouTube session" cat "$WL_TMP/anon/stderr"
+assert_output "remove-from-wl makes no request without a session" '^0$' wl_req anon 'r.length'
+
+wl_run loggedout "$WL_TMP/jar.txt" "$WL_TMP/archive" "$WL_TMP/loggedout.html"
+assert_output "remove-from-wl exits 1 when the page says LOGGED_IN false" "^1$" cat "$WL_TMP/loggedout/rc"
+assert_output "remove-from-wl never posts when logged out" '^\["GET"\]$' wl_req loggedout 'r.map((x) => x.method)'
+
+wl_run redirect "$WL_TMP/jar.txt" "$WL_TMP/archive" "$WL_TMP/delegated.html" redirect
+assert_output "remove-from-wl stops on a redirect instead of following it" '^1 1$' \
+  bash -c "echo \"\$(cat '$WL_TMP/redirect/rc') \$(node -p 'JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).length' '$WL_TMP/redirect/requests.json')\""
+
+: > "$WL_TMP/empty-archive"
+wl_run empty "$WL_TMP/jar.txt" "$WL_TMP/empty-archive" "$WL_TMP/delegated.html"
+assert_output "remove-from-wl does nothing for an empty archive" '^0 0$' \
+  bash -c "echo \"\$(cat '$WL_TMP/empty/rc') \$(node -p 'JSON.parse(require(\"fs\").readFileSync(process.argv[1], \"utf8\")).length' '$WL_TMP/empty/requests.json')\""
+
+assert_output "remove-from-wl never prints a cookie value or auth header (verbose)" "^clean$" \
+  bash -c "cat '$WL_TMP'/*/stdout '$WL_TMP'/*/stderr | grep -qE 'secret|SAPISID[13P]*HASH' && echo leaked || echo clean"
+assert_exit "remove-from-wl refuses a non-loopback SNATCH_YT_BASE" 1 \
+  env SNATCH_YT_BASE=http://example.com node ./extract_video_url.mjs --remove-from-wl "$WL_TMP/jar.txt" "$WL_TMP/archive"
+assert_exit "remove-from-wl needs both a jar and an archive" 1 \
+  node ./extract_video_url.mjs --remove-from-wl "$WL_TMP/jar.txt"
+
+rm -rf "$WL_TMP"
+
+# --- CLI: --remove-from-wl is for Watch Later only ---------------------------
+
+assert_exit "--remove-from-wl with another list exits 1" 1 \
+  bash "$SCRIPT" --remove-from-wl 'https://www.youtube.com/playlist?list=LL'
+assert_output "--remove-from-wl with another list says why" "only works on your Watch Later list" \
+  bash "$SCRIPT" --remove-from-wl 'https://www.youtube.com/playlist?list=LL'
+assert_output "--help shows --remove-from-wl" "\-\-remove-from-wl" \
+  bash "$SCRIPT" --help
+
 echo ""
 echo "-- function unit tests --"
 
@@ -493,6 +708,95 @@ trap "rm -f $FUNC_RESULTS" EXIT
     "$(grep -qF -- "-o 100%% hits/" <<< "${_t[*]}" && grep -qF -- "--download-archive 100% hits/.snatch-archive" <<< "${_t[*]}" && echo true || echo false)"
   # shellcheck disable=SC2034  # read by the sourced build_ytdlp_args
   PLAYLIST_DIR="" OUTPUT="" YTDLP_EXTRA=()
+
+  # --- Watch Later removal (--remove-from-wl) -----------------------------
+
+  wl() { is_watch_later_url "$1" && echo true || echo false; }
+  run_test "is_watch_later_url matches playlist?list=WL" "$(wl "https://www.youtube.com/playlist?list=WL")"
+  run_test "is_watch_later_url matches list=WL with more parameters" "$(wl "https://www.youtube.com/playlist?list=WL&si=abc")"
+  run_test "is_watch_later_url matches /feed/watch_later" "$(wl "https://www.youtube.com/feed/watch_later")"
+  run_test "is_watch_later_url matches :ytwatchlater" "$(wl ":ytwatchlater")"
+  run_test "is_watch_later_url rejects Liked (LL)" "$([ "$(wl "https://www.youtube.com/playlist?list=LL")" = false ] && echo true || echo false)"
+  run_test "is_watch_later_url rejects a public PL list" "$([ "$(wl "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI")" = false ] && echo true || echo false)"
+  run_test "is_watch_later_url needs the exact list id (WLx)" "$([ "$(wl "https://www.youtube.com/playlist?list=WLx")" = false ] && echo true || echo false)"
+  run_test "is_watch_later_url rejects watch?v=x&list=WL (one video)" "$([ "$(wl "https://www.youtube.com/watch?v=x&list=WL")" = false ] && echo true || echo false)"
+  run_test "is_watch_later_url rejects other keywords and sites" "$([ "$(wl ":ytfav")" = false ] && [ "$(wl "https://site.test/playlist?list=WL")" = false ] && echo true || echo false)"
+
+  REMOVE_FROM_WL=false
+  parse_args --remove-from-wl "https://www.youtube.com/playlist?list=WL"
+  run_test "parse_args sets REMOVE_FROM_WL" "$($REMOVE_FROM_WL && echo true || echo false)"
+  run_test "parse_args keeps --remove-from-wl away from yt-dlp" "$([ ${#YTDLP_EXTRA[@]} -eq 0 ] && echo true || echo false)"
+  REMOVE_FROM_WL=false
+  set +e
+  ( parse_args --remove-from-wl "https://www.youtube.com/playlist?list=LL" ) >/dev/null 2>&1
+  WLRC=$?
+  ( parse_args --remove-from-wl ":ytwatchlater" ) >/dev/null 2>&1
+  WLRC_OK=$?
+  set -e
+  run_test "parse_args refuses --remove-from-wl on another list" "$([ "$WLRC" -eq 1 ] && echo true || echo false)"
+  run_test "parse_args accepts --remove-from-wl with :ytwatchlater" "$([ "$WLRC_OK" -eq 0 ] && echo true || echo false)"
+  REMOVE_FROM_WL=false URL=""
+
+  OUTPUT="" QUALITY="" COOKIES="" COOKIE_BROWSER="brave" WL_COOKIE_JAR=""
+  PLAYLIST_DIR="Watch later" YTDLP_EXTRA=(--sleep-interval 0)
+  build_ytdlp_args _t
+  without_jar=("${_t[@]}")
+  WL_COOKIE_JAR="/tmp/wl jar.txt"
+  build_ytdlp_args _t
+  run_test "build_ytdlp_args (playlist, --remove-from-wl) dumps cookies into the jar" \
+    "$(grep -qF -- "--cookies /tmp/wl jar.txt" <<< "${_t[*]}" && echo true || echo false)"
+  run_test "build_ytdlp_args (playlist, --remove-from-wl) keeps forwarded options last" \
+    "$([ "${_t[${#_t[@]}-2]}" = "--sleep-interval" ] && [ "${_t[${#_t[@]}-1]}" = "0" ] && grep -qF -- "--cookies /tmp/wl jar.txt --cookies-from-browser brave" <<< "${_t[*]}" && echo true || echo false)"
+  run_test "build_ytdlp_args (playlist) is unchanged without --remove-from-wl" \
+    "$([ $((${#_t[@]} - 2)) -eq ${#without_jar[@]} ] && ! grep -qF -- "--cookies " <<< "${without_jar[*]}" && echo true || echo false)"
+  COOKIES="user.txt" WL_COOKIE_JAR="user.txt"
+  build_ytdlp_args _t
+  run_test "build_ytdlp_args (playlist, --remove-from-wl) passes a -c file only once" \
+    "$([ "$(grep -o -- "--cookies " <<< "${_t[*]}" | grep -c .)" -eq 1 ] && echo true || echo false)"
+  PLAYLIST_DIR="" WL_COOKIE_JAR=""
+  build_ytdlp_args _t
+  run_test "build_ytdlp_args (single video) ignores the Watch Later jar" \
+    "$([ "$(grep -o -- "--cookies " <<< "${_t[*]}" | grep -c .)" -eq 1 ] && echo true || echo false)"
+  # shellcheck disable=SC2034  # read by the sourced build_ytdlp_args
+  COOKIES="" COOKIE_BROWSER="" YTDLP_EXTRA=()
+
+  OUTPUT=""
+  run_test "playlist_dir_name uses the sanitized title" "$([ "$(playlist_dir_name "My/List")" = "My_List" ] && echo true || echo false)"
+  OUTPUT="custom"
+  run_test "playlist_dir_name prefers -o" "$([ "$(playlist_dir_name "My/List")" = "custom" ] && echo true || echo false)"
+  OUTPUT=""
+
+  WLDIR=$(mktemp -d)
+  printf 'youtube aaaaaaaaaaa\nyoutube bbbbbbbbbbb\nvimeo 12345\n\n' > "$WLDIR/.snatch-archive"
+  run_test "archive_video_count counts youtube lines only" "$([ "$(archive_video_count "$WLDIR/.snatch-archive")" = "2" ] && echo true || echo false)"
+  run_test "archive_video_count is 0 without an archive" "$([ "$(archive_video_count "$WLDIR/none")" = "0" ] && echo true || echo false)"
+
+  # remove_archived_from_watch_later against a stand-in for the node mode:
+  # prints FAKE_IDS, exits FAKE_RC, logs its arguments.
+  cat > "$WLDIR/fake.mjs" <<'FAKEEOF'
+import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.FAKE_LOG, process.argv.slice(2).join('|') + '\n');
+if (process.env.FAKE_IDS) process.stdout.write(process.env.FAKE_IDS.split(',').join('\n') + '\n');
+process.exitCode = Number(process.env.FAKE_RC || 0);
+FAKEEOF
+  REAL_EXTRACT_SCRIPT="$EXTRACT_SCRIPT"
+  EXTRACT_SCRIPT="$WLDIR/fake.mjs" PLAYLIST_DIR="$WLDIR" WL_COOKIE_JAR="$WLDIR/jar.txt"
+  export FAKE_LOG="$WLDIR/calls"
+  FAKE_IDS="aaaaaaaaaaa,bbbbbbbbbbb" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
+  run_test "remove_archived_from_watch_later succeeds when every removal did" "$([ "$rmrc" -eq 0 ] && echo true || echo false)"
+  run_test "remove_archived_from_watch_later passes --remove-from-wl <jar> <archive>" \
+    "$([ "$(head -1 "$FAKE_LOG")" = "--remove-from-wl|$WLDIR/jar.txt|$WLDIR/.snatch-archive" ] && echo true || echo false)"
+  run_test "remove_archived_from_watch_later reports the removed count" "$(grep -q "Removed 2 video(s) from Watch Later" "$WLDIR/out" && echo true || echo false)"
+  FAKE_IDS="aaaaaaaaaaa" FAKE_RC=1 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
+  run_test "remove_archived_from_watch_later fails when a removal failed" "$([ "$rmrc" -eq 1 ] && echo true || echo false)"
+  run_test "remove_archived_from_watch_later says the downloads are kept" "$(grep -q "removed 1" "$WLDIR/out" && grep -q "kept in $WLDIR/" "$WLDIR/out" && echo true || echo false)"
+  : > "$WLDIR/.snatch-archive"; : > "$FAKE_LOG"
+  FAKE_RC=1 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
+  run_test "remove_archived_from_watch_later skips the API with an empty archive" "$([ "$rmrc" -eq 0 ] && [ ! -s "$FAKE_LOG" ] && echo true || echo false)"
+  # shellcheck disable=SC2034  # read by the sourced functions
+  EXTRACT_SCRIPT="$REAL_EXTRACT_SCRIPT" PLAYLIST_DIR="" WL_COOKIE_JAR=""
+  unset FAKE_LOG
+  rm -rf "$WLDIR"
 
   # --- plan helpers -------------------------------------------------------
   # These decide what identity the downloader presents to the CDN, so their

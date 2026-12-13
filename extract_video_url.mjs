@@ -2,11 +2,50 @@
 // No Playwright - uses WebSocket directly via ws package
 
 import { execSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 import { FiltersEngine, Request as AdblockRequest } from '@ghostery/adblocker';
+
+// Desktop Chrome on macOS. Defined up here because the pure modes below run
+// before the rest of the module is evaluated (a `const` further down would
+// still be in its temporal dead zone). UA_METADATA, next to the extractor
+// setup, holds the matching Client Hints.
+const UA_STRING =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+// --- Cookie parsing (Netscape format) -------------------------------------
+// Pure, shared by the extractor (SNATCH_COOKIES) and `--remove-from-wl`.
+// Exporters mark HttpOnly cookies with a `#HttpOnly_` domain prefix: those
+// lines are cookies, not comments. Returns objects shaped for
+// Network.setCookie — add no other fields.
+function parseNetscapeCookies(content) {
+  const cookies = [];
+  for (const rawLine of String(content).split('\n')) {
+    let line = rawLine.replace(/\r$/, '');
+    let httpOnly = false;
+    if (line.startsWith('#HttpOnly_')) {
+      line = line.slice('#HttpOnly_'.length);
+      httpOnly = true;
+    }
+    if (line.startsWith('#') || !line.trim()) continue;
+    const parts = line.split('\t');
+    if (parts.length >= 7) {
+      cookies.push({
+        name: parts[5],
+        value: parts[6],
+        domain: parts[0].replace(/^\./, ''),
+        path: parts[2],
+        secure: parts[3] === 'TRUE',
+        httpOnly,
+        expires: parseInt(parts[4]) || -1,
+      });
+    }
+  }
+  return cookies;
+}
 
 // --- `--render` mode ------------------------------------------------------
 // Pure JSON → yt-dlp rendering. No browser, no temp profile. This exists so
@@ -91,10 +130,331 @@ if (process.argv[2] === '--render') {
   process.exit(1);
 }
 
+// --- `--remove-from-wl` mode ----------------------------------------------
+// After snatch downloaded the Watch Later list, remove from it every video
+// the playlist's download archive records. No browser: one GET of the list
+// page (for ytcfg and the ids currently in the list), then InnerTube's
+// browse/edit_playlist with the cookies yt-dlp used.
+//
+//   node extract_video_url.mjs --remove-from-wl <cookies.txt> <archive>
+//
+// stdout: one removed video id per line. stderr: diagnostics, prefixed
+// WL_ERROR: for failures. Exit 0 when every removal succeeded (or there was
+// nothing to do), 1 otherwise. Cookie values and the Authorization header
+// are never printed, verbose or not.
+
+const YT_ORIGIN = 'https://www.youtube.com';
+const WL_BATCH_SIZE = 25;
+
+// yt-dlp archive lines read `<extractor> <id>`; only YouTube's are ours.
+function parseArchiveIds(content) {
+  const ids = [];
+  const seen = new Set();
+  for (const raw of String(content).split('\n')) {
+    const m = raw.trim().match(/^youtube\s+([A-Za-z0-9_-]+)$/);
+    if (m && !seen.has(m[1])) {
+      seen.add(m[1]);
+      ids.push(m[1]);
+    }
+  }
+  return ids;
+}
+
+// Cookies a browser would send to https://www.youtube.com/: domain-match the
+// host, drop expired ones. One value per name, the most specific domain
+// winning, as a browser would list it first.
+function youtubeCookies(cookies, host = 'www.youtube.com', now = Date.now() / 1000) {
+  const byName = new Map();
+  for (const c of cookies) {
+    const d = String(c.domain || '').toLowerCase();
+    if (!d || !(host === d || host.endsWith('.' + d))) continue;
+    if (c.expires > 0 && c.expires < now) continue;
+    const prev = byName.get(c.name);
+    if (!prev || d.length > prev.domain.length) byName.set(c.name, { ...c, domain: d });
+  }
+  return [...byName.values()];
+}
+
+// yt-dlp's _parse_data_sync_id: "delegated||user" on a secondary channel,
+// "user||" on the primary one. Returns [delegatedSessionId, userSessionId].
+function parseDataSyncId(dataSyncId) {
+  if (!dataSyncId) return [null, null];
+  const i = dataSyncId.indexOf('||');
+  const first = i < 0 ? dataSyncId : dataSyncId.slice(0, i);
+  const second = i < 0 ? '' : dataSyncId.slice(i + 2);
+  return second ? [first, second] : [null, first];
+}
+
+// yt-dlp's _make_sid_authorization: "<scheme> <ts>_<sha1>" and, with a user
+// session id, "<scheme> <ts>_<sha1>_u" where the hash covers
+// "<user_session_id> <ts> <sid> <origin>".
+function sidAuthorization(scheme, sid, origin, userSessionId, timestamp) {
+  const hashParts = [];
+  if (userSessionId) hashParts.push(userSessionId);
+  hashParts.push(timestamp, sid, origin);
+  const hash = createHash('sha1').update(hashParts.join(' ')).digest('hex');
+  const parts = [timestamp, hash];
+  if (userSessionId) parts.push('u');
+  return `${scheme} ${parts.join('_')}`;
+}
+
+// yt-dlp's _get_sid_authorization_header. Null when no SAPISID-like cookie.
+function sidAuthorizationHeader(cookieMap, origin, userSessionId, timestamp) {
+  const sapisid = cookieMap.get('SAPISID') || cookieMap.get('__Secure-3PAPISID');
+  const schemes = [
+    ['SAPISIDHASH', sapisid],
+    ['SAPISID1PHASH', cookieMap.get('__Secure-1PAPISID')],
+    ['SAPISID3PHASH', cookieMap.get('__Secure-3PAPISID')],
+  ];
+  const auths = schemes
+    .filter(([, sid]) => sid)
+    .map(([scheme, sid]) => sidAuthorization(scheme, sid, origin, userSessionId, timestamp));
+  return auths.length ? auths.join(' ') : null;
+}
+
+// Every `ytcfg.set({...});` on the page, merged (yt-dlp's regex, which only
+// reads the first, misses keys some pages split across several calls).
+function extractYtcfg(html) {
+  const cfg = {};
+  for (const m of html.matchAll(/ytcfg\.set\s*\(\s*(\{.+?\})\s*\)\s*;/g)) {
+    try {
+      Object.assign(cfg, JSON.parse(m[1]));
+    } catch {}
+  }
+  return cfg;
+}
+
+// The JSON object that starts at html[start] ('{'), brace-matched with
+// string awareness. Null when unbalanced or invalid.
+function jsonObjectAt(html, start) {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < html.length; i++) {
+    const ch = html[i];
+    if (inString) {
+      if (ch === '\\') i++;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}' && --depth === 0) {
+      try {
+        return JSON.parse(html.slice(start, i + 1));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function extractInitialData(html) {
+  const m = /(?:window\s*\[\s*["']ytInitialData["']\s*\]|ytInitialData)\s*=\s*\{/.exec(html);
+  return m ? jsonObjectAt(html, m.index + m[0].length - 1) : null;
+}
+
+// Video ids the list page shows (playlistVideoRenderer.videoId) and whether
+// it has more to load (a continuation: the first page holds ~100 videos).
+function watchLaterContents(initialData) {
+  const ids = new Set();
+  let hasMore = false;
+  const walk = (node) => {
+    if (Array.isArray(node)) {
+      for (const n of node) walk(n);
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+    for (const [k, v] of Object.entries(node)) {
+      if (k === 'playlistVideoRenderer' && typeof v?.videoId === 'string') ids.add(v.videoId);
+      else if (k === 'continuationItemRenderer') hasMore = true;
+      walk(v);
+    }
+  };
+  walk(initialData);
+  return { ids, hasMore };
+}
+
+// Test seam: lets test.sh point the mode at a local fake YouTube. Loopback
+// only, so the session cookies can never be sent anywhere else.
+function youtubeBase() {
+  const override = process.env.SNATCH_YT_BASE || '';
+  if (!override) return YT_ORIGIN;
+  if (/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(override)) return override;
+  console.error('WL_ERROR: SNATCH_YT_BASE must be http://127.0.0.1:<port> (tests only)');
+  process.exit(1);
+}
+
+async function removeFromWatchLater(jarPath, archivePath) {
+  const verbose = process.env.SNATCH_VERBOSE === '1';
+  // Counts and flags only: never a cookie value or a header.
+  const note = (...a) => { if (verbose) console.error('[wl]', ...a); };
+  const fail = (msg) => {
+    console.error(`WL_ERROR: ${msg}`);
+    return 1;
+  };
+
+  let archived;
+  try {
+    archived = parseArchiveIds(readFileSync(archivePath, 'utf8'));
+  } catch (e) {
+    if (e.code === 'ENOENT') archived = [];
+    else return fail(`cannot read the download archive: ${e.message}`);
+  }
+  if (archived.length === 0) {
+    note('the archive lists no YouTube video: nothing to remove');
+    return 0;
+  }
+
+  let jar;
+  try {
+    jar = parseNetscapeCookies(readFileSync(jarPath, 'utf8'));
+  } catch (e) {
+    return fail(`cannot read the cookie file: ${e.message}`);
+  }
+  const cookies = youtubeCookies(jar);
+  const cookieMap = new Map(cookies.map((c) => [c.name, c.value]));
+  note(`${cookies.length} youtube.com cookie(s) out of ${jar.length}`);
+  if (!cookieMap.get('SAPISID') && !cookieMap.get('__Secure-3PAPISID') && !cookieMap.get('__Secure-1PAPISID')) {
+    return fail('no signed-in YouTube session in the cookies (no SAPISID cookie). Sign in to YouTube in your browser, or pass -c with a cookies.txt from a signed-in session');
+  }
+  const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+  const base = youtubeBase();
+
+  // 1. The list page: client config + the ids currently in Watch Later.
+  // redirect: 'manual' — a redirect means sign-in or consent, and following
+  // it would hand our Cookie header to another host.
+  let html;
+  try {
+    const res = await fetch(`${base}/playlist?list=WL`, {
+      headers: {
+        'User-Agent': UA_STRING,
+        'Accept-Language': 'en-US,en;q=0.9',
+        Cookie: cookieHeader,
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30000),
+    });
+    if (res.status !== 200) {
+      return fail(`the Watch Later page answered HTTP ${res.status}${res.status >= 300 && res.status < 400 ? ' (a redirect: YouTube did not accept the session)' : ''}`);
+    }
+    html = await res.text();
+  } catch (e) {
+    return fail(`cannot load the Watch Later page: ${e.message}`);
+  }
+
+  const cfg = extractYtcfg(html);
+  if (Object.keys(cfg).length === 0) return fail("cannot read YouTube's page config (ytcfg)");
+  if (cfg.LOGGED_IN === false) {
+    return fail('YouTube says this session is not signed in. Sign in to YouTube in your browser, or pass -c with a cookies.txt from a signed-in session');
+  }
+  const ctx = cfg.INNERTUBE_CONTEXT && typeof cfg.INNERTUBE_CONTEXT === 'object' ? cfg.INNERTUBE_CONTEXT : {};
+  const clientVersion = cfg.INNERTUBE_CLIENT_VERSION || ctx.client?.clientVersion;
+  if (!clientVersion) return fail('cannot read the InnerTube client version from the page');
+  const initialData = extractInitialData(html);
+
+  const dataSyncId = cfg.DATASYNC_ID || initialData?.responseContext?.mainAppWebResponseContext?.datasyncId;
+  const [syncDelegated, syncUser] = parseDataSyncId(typeof dataSyncId === 'string' ? dataSyncId : '');
+  const delegatedSessionId = (typeof cfg.DELEGATED_SESSION_ID === 'string' && cfg.DELEGATED_SESSION_ID) || syncDelegated;
+  const userSessionId = (typeof cfg.USER_SESSION_ID === 'string' && cfg.USER_SESSION_ID) || syncUser;
+  const sessionIndex = Number.isInteger(Number.parseInt(cfg.SESSION_INDEX, 10)) ? Number.parseInt(cfg.SESSION_INDEX, 10) : 0;
+  const visitorData = cfg.VISITOR_DATA || ctx.client?.visitorData;
+  note(`client ${clientVersion}, session index ${sessionIndex}, user session id ${userSessionId ? 'yes' : 'no'}, delegated ${delegatedSessionId ? 'yes' : 'no'}`);
+
+  // 2. Which archived videos to remove. The page lists the first ~100 only:
+  // past that, an archived id it doesn't show may still be further down, so
+  // it is attempted anyway. Without a readable list at all, attempt them all.
+  let targets;
+  const contents = initialData ? watchLaterContents(initialData) : null;
+  if (contents && contents.ids.size > 0 && !contents.hasMore) {
+    targets = archived.filter((id) => contents.ids.has(id));
+    note(`${archived.length} archived, ${contents.ids.size} in Watch Later, ${targets.length} to remove`);
+  } else if (contents && contents.ids.size > 0) {
+    const shown = archived.filter((id) => contents.ids.has(id));
+    const unseen = archived.filter((id) => !contents.ids.has(id));
+    targets = [...shown, ...unseen];
+    note(`Watch Later has more than one page: ${shown.length} archived video(s) seen, ${unseen.length} attempted blind`);
+  } else {
+    targets = archived;
+    note(`could not read the videos in Watch Later: attempting all ${archived.length} archived video(s)`);
+  }
+  if (targets.length === 0) return 0;
+
+  // 3. Remove, in batches. Headers mirror yt-dlp's generate_api_headers.
+  const context = { ...ctx, client: { ...(ctx.client || {}), clientName: ctx.client?.clientName || 'WEB', clientVersion, hl: 'en' } };
+  let failed = 0;
+  for (let i = 0; i < targets.length; i += WL_BATCH_SIZE) {
+    const batch = targets.slice(i, i + WL_BATCH_SIZE);
+    const timestamp = String(Math.round(Date.now() / 1000));
+    const headers = {
+      'Content-Type': 'application/json',
+      'User-Agent': UA_STRING,
+      Origin: YT_ORIGIN,
+      'X-Origin': YT_ORIGIN,
+      'X-Youtube-Client-Name': String(cfg.INNERTUBE_CONTEXT_CLIENT_NAME || 1),
+      'X-Youtube-Client-Version': clientVersion,
+      'X-Goog-AuthUser': String(sessionIndex),
+      Cookie: cookieHeader,
+    };
+    const auth = sidAuthorizationHeader(cookieMap, YT_ORIGIN, userSessionId, timestamp);
+    if (auth) headers.Authorization = auth;
+    if (delegatedSessionId) headers['X-Goog-PageId'] = delegatedSessionId;
+    if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+    if (cfg.LOGGED_IN === true) headers['X-Youtube-Bootstrap-Logged-In'] = 'true';
+
+    const body = {
+      context,
+      playlistId: 'WL',
+      actions: batch.map((id) => ({ action: 'ACTION_REMOVE_VIDEO_BY_VIDEO_ID', removedVideoId: id })),
+    };
+    let status = 0;
+    let text = '';
+    try {
+      const res = await fetch(`${base}/youtubei/v1/browse/edit_playlist?prettyPrint=false`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(30000),
+      });
+      status = res.status;
+      text = await res.text();
+    } catch (e) {
+      console.error(`WL_ERROR: request failed for ${batch.length} video(s): ${e.message}`);
+      failed += batch.length;
+      continue;
+    }
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    if (status === 200 && json?.status === 'STATUS_SUCCEEDED') {
+      for (const id of batch) console.log(id);
+      continue;
+    }
+    const excerpt = text.replace(/\s+/g, ' ').trim().slice(0, 200);
+    console.error(`WL_ERROR: YouTube refused to remove ${batch.length} video(s): HTTP ${status}${json?.status ? ` ${json.status}` : ''}${excerpt ? ` — ${excerpt}` : ''}`);
+    failed += batch.length;
+  }
+  return failed > 0 ? 1 : 0;
+}
+
+if (process.argv[2] === '--remove-from-wl') {
+  const [jarPath, archivePath] = process.argv.slice(3);
+  if (!jarPath || !archivePath) {
+    console.error('Usage: node extract_video_url.mjs --remove-from-wl <cookies.txt> <archive>');
+    process.exit(1);
+  }
+  const rc = await removeFromWatchLater(jarPath, archivePath);
+  // stdout is asynchronous on a macOS pipe: let the removed ids drain before
+  // exiting, or download.sh would undercount them.
+  await new Promise((resolve) => process.stdout.write('', resolve));
+  process.exit(rc);
+}
+
 const url = process.argv[2];
 if (!url) {
   console.error('Usage: node extract_video_url.mjs <URL>');
   console.error('       node extract_video_url.mjs --render <plan.json> list|args|cmd [index]');
+  console.error('       node extract_video_url.mjs --remove-from-wl <cookies.txt> <archive>');
   process.exit(1);
 }
 
@@ -120,12 +480,10 @@ const COOKIE_JAR_OUT = process.env.SNATCH_COOKIE_JAR || '';
 
 const CHROME_PROFILE = mkdtempSync(join(tmpdir(), 'snatch-chrome-'));
 
-// User-Agent + Client Hints metadata that mirror a real macOS Chrome 131.
+// Client Hints metadata matching UA_STRING (defined at the top of the file).
 // Cloudflare Bot Fight Mode flags requests where Sec-CH-UA-* headers
 // disagree with the UA string or contain "HeadlessChrome", so we override
 // both the UA and the Client Hints together.
-const UA_STRING =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const UA_METADATA = {
   brands: [
     { brand: 'Google Chrome', version: '131' },
@@ -647,25 +1005,7 @@ const CLICK_CONSENT_AND_PLAY_SCRIPT = `(function() {
 function parseCookiesFile(filePath) {
   if (!filePath || !existsSync(filePath)) return [];
   try {
-    const content = readFileSync(filePath, 'utf8');
-    const cookies = [];
-    for (const rawLine of content.split('\n')) {
-      const line = rawLine.replace(/\r$/, '');
-      if (line.startsWith('#') || !line.trim()) continue;
-      const parts = line.split('\t');
-      if (parts.length >= 7) {
-        cookies.push({
-          name: parts[5],
-          value: parts[6],
-          domain: parts[0].replace(/^\./, ''),
-          path: parts[2],
-          secure: parts[3] === 'TRUE',
-          httpOnly: false,
-          expires: parseInt(parts[4]) || -1,
-        });
-      }
-    }
-    return cookies;
+    return parseNetscapeCookies(readFileSync(filePath, 'utf8'));
   } catch (e) {
     debug('Failed to parse cookies file:', e.message);
     return [];

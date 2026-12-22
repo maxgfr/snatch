@@ -91,6 +91,7 @@ fetched it, and replays that:
   site that is the embed host (`cloudnestra`, `vidcdn`, …), *not* the page you
   passed. Sending the page URL is the classic cause of "extraction worked, but
   the download 403s".
+  When the browser sent no Referer, snatch sends none.
 - **The browser's User-Agent** — Cloudflare's `cf_clearance` and many signed
   tokens are bound to it.
 - **The session cookie jar**, exported in Netscape format and handed to
@@ -103,13 +104,19 @@ fetched it, and replays that:
   query propagated (`--extractor-args generic:variant_query;…`).
 
 `snatch -n` prints all of it: the URLs, a ready-to-paste `yt-dlp` command with
-those headers, and the full JSON plan. Dry-run deliberately keeps the exported
-cookie jar on disk (and says where) so that command still works later — delete
-it when you're done, it holds live session cookies.
+those headers, and the full JSON plan. If the extraction
+stopped halfway, it prints what it has, says it is incomplete and exits with an
+error. Dry-run deliberately keeps the exported cookie jar on disk (and says
+where) so that command still works later — delete it when you're done, it holds
+live session cookies.
 
 A DRM-protected stream is reported rather than attempted, and if one happens to
 rank first, snatch falls through to the best clear stream below it instead of
 giving up.
+
+The curl and ffmpeg fallbacks only replace a file once the new one is a complete
+video. On screen, snatch hides the keys in URLs, headers and cookies, also with
+`-d`; only the output of `-n` has them in full.
 
 ## YouTube: "Sign in to confirm you're not a bot"
 
@@ -174,8 +181,10 @@ know. If some videos failed, the ones that did download are still removed.
 - It needs a signed-in session: the same browser as the download (your
   default browser's, `-b`), read again right before the removal because
   Google renews the session cookies during a long download; or the file given
-  with `-c`, used as-is. snatch calls YouTube's own API with them, no browser
-  window involved.
+  with `-c`, used as-is. One of them only: with several sources of cookies
+  (`-c` and `-b`, or another `--cookies` after `--`) snatch refuses to start,
+  since the removal could then act on another account than the download. snatch calls
+  YouTube's own API with them, no browser window involved.
 - If the removal fails, the videos stay downloaded and snatch exits with an
   error. Rerun the same command: the archive skips what's already there and
   the removal is tried again.

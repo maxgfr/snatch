@@ -3,9 +3,12 @@
 
 import { execSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import {
+  readFileSync, writeFileSync, chmodSync, existsSync, mkdtempSync, rmSync, openSync, readSync, fstatSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { format } from 'node:util';
 import WebSocket from 'ws';
 import { FiltersEngine, Request as AdblockRequest } from '@ghostery/adblocker';
 
@@ -15,6 +18,24 @@ import { FiltersEngine, Request as AdblockRequest } from '@ghostery/adblocker';
 // setup, holds the matching Client Hints.
 const UA_STRING =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+// --- Diagnostics without secrets -------------------------------------------
+// Everything written to stderr goes through here: the credentials of a URL, the
+// values of its parameters (query, fragment, and `/exp=…~hmac=…/` in the path;
+// all but YouTube's v= and list=) and Cookie / Authorization values are hidden.
+// Same rules as redact() in download.sh. stdout and the plan are the product,
+// and keep complete URLs.
+const redact = (s) =>
+  String(s)
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]*@/gi, '$1***@')
+    .replace(/([?&#;])([^=&#\s"<>?]+)=[^&#\s"<>]*/g, (m, sep, name) =>
+      /^(v|list)$/.test(name) ? m : `${sep}${name}=***`)
+    .replace(/([?&])([^=&#\s"<>]+)(?=[&#\s"<>]|$)/g, '$1***')
+    .replace(/([/~])([\w.%-]+)=[^/?#\s"<>]*/g, '$1$2=***')
+    .replace(/(authorization|cookie)("?\s*:).*/gi, '$1$2 ***')
+    .replace(/(bearer)\s+\S+/gi, '$1 ***');
+const writeError = console.error.bind(console);
+console.error = (...args) => writeError('%s', redact(format(...args)));
 
 // --- Cookie parsing (Netscape format) -------------------------------------
 // Pure, shared by the extractor (SNATCH_COOKIES) and `--remove-from-wl`.
@@ -128,6 +149,130 @@ if (process.argv[2] === '--render') {
 
   console.error(`RENDER_ERROR: unknown mode "${mode}" (list|args|cmd|get)`);
   process.exit(1);
+}
+
+// --- `--check-media` mode --------------------------------------------------
+// Is this file a whole video? Read from its structure, so it needs no ffprobe:
+//
+//   node extract_video_url.mjs --check-media <file>
+//
+// Exit 0: a complete MP4/MOV, Matroska/WebM or MPEG-TS. 1: it is not (truncated,
+// only a header, a text answer). 3: a format this check doesn't know.
+
+const MEDIA_OK = 0;
+const MEDIA_BAD = 1;
+const MEDIA_UNKNOWN = 3;
+
+function checkMedia(path) {
+  const fd = openSync(path, 'r');
+  const { size } = fstatSync(fd);
+  const read = (pos, length) => {
+    const buf = Buffer.alloc(Math.max(0, Math.min(length, size - pos)));
+    return buf.subarray(0, readSync(fd, buf, 0, buf.length, pos));
+  };
+  const head = read(0, 512);
+  if (head.length === 0) return MEDIA_BAD;
+  // An HTML page, a JSON or XML answer, a playlist.
+  if (/^\s*(<|\{|\[|#EXTM3U)/.test(head.toString('utf8').replace(/^\uFEFF/, ''))) return MEDIA_BAD;
+  if (/^(ftyp|styp|moov|mdat|free|skip|wide)$/.test(head.toString('latin1', 4, 8))) return checkMp4(read, size);
+  if (head.length >= 4 && head.readUInt32BE(0) === 0x1a45dfa3) return checkMatroska(read, size);
+  if (size >= 188 * 3 && [0, 188, 376].every((at) => head[at] === 0x47)) {
+    return size % 188 === 0 ? MEDIA_OK : MEDIA_BAD;
+  }
+  return MEDIA_UNKNOWN;
+}
+
+// Top-level boxes, each one whole: moov (with a track) says what the samples
+// are, mdat holds them.
+function checkMp4(read, size) {
+  let moov = false;
+  let mdat = false;
+  let lastChunk = 0;
+  let pos = 0;
+  while (pos < size) {
+    const h = read(pos, 16);
+    let length = h.length >= 8 ? h.readUInt32BE(0) : -1;
+    const type = h.toString('latin1', 4, 8);
+    let header = 8;
+    if (length === 1 && h.length === 16) {
+      length = Number(h.readBigUInt64BE(8));
+      header = 16;
+    } else if (length === 0) length = size - pos; // "up to the end of the file"
+    // Padding after the last box is harmless; before moov and mdat it isn't.
+    if (length < header || !/^[\x20-\x7e\xa9]{4}$/.test(type)) break;
+    if (pos + length > size) {
+      if (/^(moov|mdat|moof)$/.test(type)) return MEDIA_BAD;
+      break;
+    }
+    if (type === 'moov') {
+      const box = read(pos, Math.min(length, 64 * 1024 * 1024));
+      moov = box.includes('trak');
+      lastChunk = Math.max(lastChunk, lastChunkOffset(box));
+    }
+    if (type === 'mdat' && length > header) mdat = true;
+    pos += length;
+  }
+  return moov && mdat && lastChunk < size ? MEDIA_OK : MEDIA_BAD;
+}
+
+// The highest offset the stco / co64 tables point at: past the end of the file,
+// samples are missing.
+function lastChunkOffset(moov) {
+  let last = 0;
+  for (const [type, width] of [['stco', 4], ['co64', 8]]) {
+    for (let at = moov.indexOf(type); at >= 0; at = moov.indexOf(type, at + 4)) {
+      if (at + 12 > moov.length) break;
+      const end = at + 12 + moov.readUInt32BE(at + 8) * width;
+      if (end > moov.length) continue;
+      for (let i = at + 12; i < end; i += width) {
+        last = Math.max(last, width === 4 ? moov.readUInt32BE(i) : Number(moov.readBigUInt64BE(i)));
+      }
+    }
+  }
+  return last;
+}
+
+// EBML header, then one Segment that fits in the file (or is of unknown length,
+// as in a live recording) and has at least one Cluster of frames.
+function checkMatroska(read, size) {
+  // An element: its id, where its content starts, and its length (-1: unknown).
+  const element = (pos) => {
+    const h = read(pos, 12);
+    if (h.length < 2 || h[0] === 0) return null;
+    const idLength = Math.clz32(h[0]) - 23;
+    const lengthBytes = Math.clz32(h[idLength]) - 23;
+    if (lengthBytes > 8 || h.length < idLength + lengthBytes) return null;
+    let length = h[idLength] & (0xff >> lengthBytes);
+    let unknown = length === 0xff >> lengthBytes;
+    for (let i = 1; i < lengthBytes; i++) {
+      const byte = h[idLength + i];
+      unknown &&= byte === 0xff;
+      length = length * 256 + byte;
+    }
+    return { id: h.toString('hex', 0, idLength), start: pos + idLength + lengthBytes, length: unknown ? -1 : length };
+  };
+  const ebml = element(0);
+  const segment = ebml && element(ebml.start + ebml.length);
+  if (segment?.id !== '18538067') return MEDIA_BAD;
+  if (segment.length >= 0 && segment.start + segment.length > size) return MEDIA_BAD;
+  for (let pos = segment.start; pos < size; ) {
+    const child = element(pos);
+    if (!child) break;
+    if (child.id === '1f43b675') return MEDIA_OK;
+    if (child.length < 0) break;
+    pos = child.start + child.length;
+  }
+  return MEDIA_BAD;
+}
+
+if (process.argv[2] === '--check-media') {
+  let verdict = MEDIA_BAD;
+  try {
+    verdict = checkMedia(process.argv[3]);
+  } catch (e) {
+    console.error(`MEDIA_ERROR: ${e.message}`);
+  }
+  process.exit(verdict);
 }
 
 // --- `--remove-from-wl` mode ----------------------------------------------
@@ -430,7 +575,8 @@ async function removeFromWatchLater(jarPath, archivePath) {
       for (const id of batch) console.log(id);
       continue;
     }
-    const excerpt = text.replace(/\s+/g, ' ').trim().slice(0, 200);
+    // Never the body itself: it starts with the session's visitor data.
+    const excerpt = String(json?.error?.message || '').replace(/\s+/g, ' ').trim().slice(0, 200);
     console.error(`WL_ERROR: YouTube refused to remove ${batch.length} video(s): HTTP ${status}${json?.status ? ` ${json.status}` : ''}${excerpt ? ` — ${excerpt}` : ''}`);
     failed += batch.length;
   }
@@ -1074,6 +1220,8 @@ async function extract() {
         referer: '',
         origin: '',
         frameUrl: '',
+        documentURL: '',
+        referrerPolicy: '',
         sessionId: undefined,
         status: null,
         contentType: '',
@@ -1100,6 +1248,43 @@ async function extract() {
     }
   };
 
+  // The Referer a browser sends for `target` from the document at `from`. Only
+  // for a request nobody saw: what Chrome did send always wins, silence
+  // included. By default another host gets the origin alone, so the page's own
+  // address, and any key in it, stays private.
+  const browserReferer = (from, target, policy = '') => {
+    let page, dest;
+    try {
+      page = new URL(from);
+      dest = new URL(target);
+    } catch {
+      return '';
+    }
+    if (!/^https?:$/.test(page.protocol)) return '';
+    page.username = page.password = page.hash = '';
+    const origin = page.origin + '/';
+    const same = page.origin === dest.origin;
+    const downgrade = page.protocol === 'https:' && dest.protocol === 'http:';
+    switch (policy) {
+      case 'no-referrer': return '';
+      case 'unsafe-url': return page.href;
+      case 'origin': return origin;
+      case 'same-origin': return same ? page.href : '';
+      case 'origin-when-cross-origin': return same ? page.href : origin;
+      case 'strict-origin': return downgrade ? '' : origin;
+      case 'no-referrer-when-downgrade': return downgrade ? '' : page.href;
+      default: return same ? page.href : downgrade ? '' : origin;
+    }
+  };
+
+  // Referer and Origin of a URL we are about to hand over.
+  const identityOf = (c, u) => {
+    if (c.headersObserved) return { referer: c.referer, origin: c.origin };
+    const from = c.documentURL || c.frameUrl || url;
+    const referer = c.referer || browserReferer(from, u, c.referrerPolicy);
+    return { referer, origin: c.origin || (referer ? originOf(from) : '') };
+  };
+
   // DOM-scraped URLs carry no network context of their own, so remember which
   // frame we scraped them from. Without this, live validation re-fetches them
   // from the TOP page and sends the wrong Referer — turning a perfectly good
@@ -1121,8 +1306,6 @@ async function extract() {
       const c = ctxFor(u);
       if (c.sessionId === undefined && sid !== undefined) c.sessionId = sid;
       if (!c.frameUrl && frameUrl) c.frameUrl = frameUrl;
-      if (!c.referer && frameUrl) c.referer = frameUrl;
-      if (!c.origin && frameUrl) c.origin = originOf(frameUrl);
     }
   };
 
@@ -1137,23 +1320,30 @@ async function extract() {
     // one from documentURL. Some CDNs reject a request carrying a Referer
     // they never issued the token for, so a fabricated header turns a working
     // URL into a 403.
-    c.referer = ref || '';
-    c.origin = org || (ref ? originOf(ref) : '');
+    c.referer = ref;
+    c.origin = org;
     c.headersObserved = true;
   };
 
-  const recordRequestContext = (u, { headers, documentURL, sessionId: sid, requestId }) => {
+  const recordRequestContext = (u, { headers, documentURL, referrerPolicy, sessionId: sid, requestId }) => {
     if (!u || !/^https?:/i.test(u)) return;
     const c = ctxFor(u);
     // Distinguishes "the browser asked for this" from "we scraped it out of
     // the DOM". Only the latter may be live-validated: re-fetching a request
     // that is merely still in flight can burn a one-shot signed token.
     c.requested = true;
-    // First writer wins for the inferred values: the original request is the
+    // First writer wins for the provisional values: the original request is the
     // one the token was signed against. Extra-info may still overwrite them
-    // below with the authoritative headers.
-    if (!c.referer) c.referer = header(headers, 'referer') || documentURL || '';
-    if (!c.origin) c.origin = header(headers, 'origin') || originOf(c.referer);
+    // below with the authoritative headers — and once it has, nothing here may
+    // fill in what Chrome left out.
+    if (!c.headersObserved) {
+      if (!c.referer) c.referer = header(headers, 'referer');
+      if (!c.origin) c.origin = header(headers, 'origin');
+    }
+    if (!c.documentURL && documentURL) {
+      c.documentURL = documentURL;
+      c.referrerPolicy = referrerPolicy || '';
+    }
     if (!c.frameUrl && documentURL) c.frameUrl = documentURL;
     if (c.sessionId === undefined && sid !== undefined) c.sessionId = sid;
     if (!requestId) return;
@@ -1471,9 +1661,17 @@ async function extract() {
     urlInitiators.set(u, stack);
   };
 
+  // HTTP status of the pages themselves: by frame for our own tab, and by URL for
+  // the embeds. An error page has no video, but that is not what went wrong.
+  const documentStatus = new Map();
+
   // Collect video URLs from network
   browser.on('Network.responseReceived', (params, sid) => {
     const u = params.response?.url || '';
+    if (params.type === 'Document' && params.response?.status) {
+      if (sid === undefined || sid === sessionId) documentStatus.set(params.frameId, params.response.status);
+      documentStatus.set(u, params.response.status);
+    }
     const ct = header(params.response?.headers, 'content-type') || params.response?.mimeType || '';
     // Record the real HTTP outcome even for URLs we go on to reject. A 403
     // seen here is precisely what must never be handed to yt-dlp, and it is
@@ -1517,6 +1715,7 @@ async function extract() {
     recordRequestContext(u, {
       headers: params.request?.headers,
       documentURL: params.documentURL,
+      referrerPolicy: params.request?.referrerPolicy,
       sessionId: sid,
       requestId: params.requestId,
     });
@@ -1586,29 +1785,40 @@ async function extract() {
 
   // Navigate to URL
   let navigationError = '';
-  debug('Navigating to:', url, REFERER ? `(referrer: ${REFERER})` : '');
+  let mainFrame;
+  let navigationTimeout = '';
+  // As a browser would: the origin alone when the parent page is on another host.
+  const referrer = REFERER ? browserReferer(REFERER, url) : '';
+  const failedNavigation = (nav) =>
+    nav?.errorText && !/ERR_ABORTED|ERR_BLOCKED_BY_CLIENT/.test(nav.errorText) ? nav.errorText : '';
+  debug('Navigating to:', url, referrer ? `(referrer: ${referrer})` : '');
   try {
     // Pass referrer ONLY on the top-level navigation. Chrome/Chromium will
     // then let the document manage Referer for its own sub-resources
     // (which become same-origin vidcdn.co → vidcdn.co, as a real browser
     // would do when the iframe was loaded from its parent page).
     const navParams = { url };
-    if (REFERER) navParams.referrer = REFERER;
+    if (referrer) navParams.referrer = referrer;
     const nav = await send('Page.navigate', navParams);
     // Chrome reports a page it couldn't open here, not as a CDP error. Going on
     // would only search its error page and conclude there is no video.
     // ERR_ABORTED is a navigation that became a download or a 204, and
     // ERR_BLOCKED_BY_CLIENT is told apart below.
-    if (nav?.errorText && !/ERR_ABORTED|ERR_BLOCKED_BY_CLIENT/.test(nav.errorText)) {
-      navigationError = nav.errorText;
-    }
+    navigationError = failedNavigation(nav);
+    mainFrame = nav?.frameId;
   } catch (e) {
-    console.error('NAVIGATE_ERROR:' + e.message);
+    // Refused: there is no page to search. A slow server only times the command
+    // out, and its page may still come.
+    if (/^CDP timeout/.test(e.message)) navigationTimeout = e.message;
+    else navigationError = e.message;
   }
   if (navigationError) throw new Error(`the page could not be opened (${navigationError})`);
 
   // Wait for page load event (or timeout)
   await loadPromise;
+  if (navigationTimeout && documentStatus.size === 0) {
+    throw new Error(`the page could not be opened (${navigationTimeout})`);
+  }
 
   // Grace period for dynamic content after load
   await new Promise((r) => setTimeout(r, 2000));
@@ -1656,7 +1866,7 @@ async function extract() {
         const afterUrl = await browser.evaluate(sessionId, 'window.location.href');
         if (afterUrl !== beforeUrl) {
           debug('Click caused navigation to:', afterUrl, '- navigating back');
-          await send('Page.navigate', { url: beforeUrl });
+          navigationError = failedNavigation(await send('Page.navigate', { url: beforeUrl }));
           await new Promise((r) => setTimeout(r, 2000));
         }
       } catch (e) {
@@ -2093,6 +2303,8 @@ async function extract() {
     // it in a pristine browser would lose the cookies that the embed token
     // is bound to, and would just fail again.
     internalFollowExhausted = true;
+    const embedStatus = [...visited].map((u) => documentStatus.get(u)).find((status) => status >= 400);
+    if (embedStatus) console.error(`EXTRACT_ERROR:the embedded player answered HTTP ${embedStatus}`);
     console.error('INTERNAL_FOLLOW_EXHAUSTED');
   }
 
@@ -2136,7 +2348,13 @@ async function extract() {
   // A URL containing a newline would print as two stdout lines while staying
   // one plan candidate, desynchronising every index the shell computes.
   const results = [...videoUrls].filter((u) => u && !/[\r\n]/.test(u));
-  if (results.length === 0) throw new Error('NO_VIDEO_URL_FOUND');
+  // An outage or a refusal is not a page without a video.
+  const pageStatus = documentStatus.get(mainFrame) ?? documentStatus.get(url);
+  const pageError = navigationError
+    ? `the page could not be opened (${navigationError})`
+    : pageStatus >= 400 ? `the page answered HTTP ${pageStatus}` : '';
+  if (results.length === 0) throw new Error(pageError || 'NO_VIDEO_URL_FOUND');
+  if (pageError && results.every((u) => u.startsWith('IFRAME:'))) console.error('EXTRACT_ERROR:' + pageError);
 
   // Page-origin registrable domain (eTLD+1 approximation, good enough for scoring).
   const pageHost = (() => {
@@ -2165,6 +2383,7 @@ async function extract() {
     const ctx = (!isIframe && reqContext.get(raw)) || {};
     const cls = classifyManifest(ctx.manifestBody, ctx.contentType || '');
     const status = ctx.status ?? null;
+    const { referer, origin } = isIframe ? { referer: '', origin: '' } : identityOf(ctx, raw);
     return {
       url: raw,
       kind: isIframe ? 'iframe' : 'video',
@@ -2172,8 +2391,8 @@ async function extract() {
       manifest: cls.manifest,
       qualities: cls.qualities,
       drm: cls.drm,
-      referer: ctx.referer || '',
-      origin: ctx.origin || '',
+      referer,
+      origin,
       frame_url: ctx.frameUrl || '',
       http_status: status,
       content_type: ctx.contentType || '',
@@ -2290,6 +2509,9 @@ async function extract() {
     } catch (e) {
       debug('Validation eval failed:', e.message);
     }
+    // Chrome has just asked for this URL: what it sent replaces our guess.
+    const sent = reqContext.get(c.url);
+    if (sent) Object.assign(c, identityOf(sent, c.url));
     // Non-regression rule: only a definite HTTP status may demote a
     // candidate. A network error, a dead session or a timeout leaves it
     // "unverified" and unpenalized — we can never do worse than before.
@@ -2499,8 +2721,7 @@ async function extract() {
 
   const buildYtdlpArgs = (c) => {
     const args = [];
-    const ref = c.referer || c.frame_url || url;
-    if (ref) args.push('--referer', ref);
+    if (c.referer) args.push('--referer', c.referer);
     args.push('--user-agent', UA_STRING);
     // yt-dlp splits --add-headers on the first colon, so no space after it.
     if (c.origin) args.push('--add-headers', `Origin:${c.origin}`);
@@ -2530,7 +2751,7 @@ async function extract() {
         manifest: c.manifest,
         qualities: c.qualities,
         drm: c.drm,
-        referer: c.referer || c.frame_url || '',
+        referer: c.referer,
         origin: c.origin,
         frame_url: c.frame_url,
         http_status: c.http_status,

@@ -271,6 +271,39 @@ assert_output "render args emits 8 NUL-terminated arguments" "^8$" echo "$NARGS"
 
 rm -f "$PLAN_FIXTURE" "$PLAN_FIXTURE.cmd"
 
+# --- Is this file a whole video? --------------------------------------------
+# fixtures/clip.mp4 is a real one: one second of H.264 and AAC, made by ffmpeg.
+
+echo ""
+echo "-- media check (node mode) --"
+
+MEDIA=$(mktemp -d)
+CLIP="$PWD/fixtures/clip.mp4"
+# media_file <name> <js expression over clip, a Buffer>
+media_file() {
+  node -e 'const fs = require("fs"); const clip = fs.readFileSync(process.argv[1]);
+fs.writeFileSync(process.argv[2], new Function("clip", "return (" + process.argv[3] + ")")(clip));' "$CLIP" "$MEDIA/$1" "$2"
+}
+media_file header.mp4 'clip.subarray(0, 32)'
+media_file zeros.mp4 'Buffer.concat([clip.subarray(0, 32), Buffer.alloc(4096)])'
+media_file cut.mp4 'clip.subarray(0, clip.length - 200)'
+media_file padded.mp4 'Buffer.concat([clip, Buffer.alloc(64)])'
+media_file page.mp4 '"\n<!DOCTYPE html><title>player</title>"'
+media_file json.mp4 'JSON.stringify({ error: "expired" })'
+media_file image.mp4 'Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64")'
+media_file whole.webm 'Buffer.from("1a45dfa3801853806785" + "1f43b67580", "hex")'
+media_file cut.webm 'Buffer.from("1a45dfa3801853806795" + "1f43b67580", "hex")'
+media_file whole.ts 'Buffer.concat(Array(4).fill(Buffer.concat([Buffer.from([0x47]), Buffer.alloc(187)])))'
+media_check() { node ./extract_video_url.mjs --check-media "$1"; }
+assert_exit "a real clip is a complete video" 0 media_check "$CLIP"
+assert_exit "padding after the last box is fine" 0 media_check "$MEDIA/padded.mp4"
+assert_exit "a complete WebM is recognised" 0 media_check "$MEDIA/whole.webm"
+assert_exit "a complete MPEG-TS is recognised" 0 media_check "$MEDIA/whole.ts"
+for bad in header.mp4 zeros.mp4 cut.mp4 page.mp4 json.mp4 cut.webm; do
+  assert_exit "$bad is not a complete video" 1 media_check "$MEDIA/$bad"
+done
+assert_exit "an image is not vouched for" 3 media_check "$MEDIA/image.mp4"
+
 # --- Watch Later removal: the node mode ------------------------------------
 # `--remove-from-wl` runs against a fake YouTube on 127.0.0.1 (SNATCH_YT_BASE
 # only accepts loopback). The harness serves a list page, answers
@@ -307,7 +340,7 @@ const server = http.createServer((req, res) => {
     }
     if (scenario === 'refuse') {
       res.writeHead(400, { 'content-type': 'application/json' });
-      res.end('{"error":{"code":400,"message":"Precondition check failed."}}');
+      res.end('{"responseContext":{"visitorData":"visitor-secret"},"error":{"code":400,"message":"Precondition check failed."}}');
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -643,6 +676,7 @@ trap "rm -f $FUNC_RESULTS" EXIT
 
   run_test "is_youtube_url matches watch URLs" "$(is_youtube_url "https://www.youtube.com/watch?v=x" && is_youtube_url "https://youtu.be/x" && is_youtube_url "https://m.youtube.com/shorts/x" && echo true || echo false)"
   run_test "is_youtube_url ignores other sites" "$(is_youtube_url "https://notyoutube.com/v" || is_youtube_url "https://site.test/?ref=youtube.com" && echo false || echo true)"
+  run_test "is_youtube_url compares the real host" "$(is_youtube_url "https://evil.test/?x=.youtube.com/" || is_youtube_url "https://www.youtube.com:80@evil.test/playlist?list=WL" || is_youtube_url "https://evil.test#.youtube.com/" && echo false || echo true)"
   run_test "is_youtube_url accepts yt-dlp's :ytwatchlater keyword" "$(is_youtube_url ":ytwatchlater" && echo true || echo false)"
 
   # --- YouTube playlists ---------------------------------------------------
@@ -722,7 +756,30 @@ trap "rm -f $FUNC_RESULTS" EXIT
   run_test "is_watch_later_url rejects watch?v=x&list=WL (one video)" "$([ "$(wl "https://www.youtube.com/watch?v=x&list=WL")" = false ] && echo true || echo false)"
   run_test "is_watch_later_url rejects other keywords and sites" "$([ "$(wl ":ytfav")" = false ] && [ "$(wl "https://site.test/playlist?list=WL")" = false ] && echo true || echo false)"
 
-  REMOVE_FROM_WL=false
+  run_test "is_watch_later_url never reads the fragment" "$([ "$(wl "https://www.youtube.com/playlist?list=LL#?list=WL")" = false ] && [ "$(wl "https://www.youtube.com/playlist?list=LL#&list=WL")" = false ] && [ "$(wl "https://www.youtube.com/feed/history#/feed/watch_later")" = false ] && echo true || echo false)"
+  run_test "is_watch_later_url still accepts WL with a fragment" "$(wl "https://www.youtube.com/playlist?list=WL#top")"
+  run_test "is_watch_later_url rejects a second list=" "$([ "$(wl "https://www.youtube.com/playlist?list=LL&list=WL")" = false ] && [ "$(wl "https://www.youtube.com/playlist?list=WL&list=LL")" = false ] && echo true || echo false)"
+  run_test "is_watch_later_url rejects list=WL on another page" "$([ "$(wl "https://www.youtube.com/feed/history?list=WL")" = false ] && [ "$(wl "https://www.youtube.com/@someone?list=WL")" = false ] && [ "$(wl "https://www.youtube.com/feed/watch_later?list=LL")" = false ] && echo true || echo false)"
+  run_test "is_personal_youtube_list never reads the fragment" "$(is_personal_youtube_list "https://www.youtube.com/playlist?list=PLx#?list=WL" && echo false || echo true)"
+  run_test "is_youtube_playlist_url never reads the fragment" "$(is_youtube_playlist_url "https://www.youtube.com/watch?v=x#/playlist" || is_youtube_playlist_url "https://www.youtube.com/about#?list=PLx" && echo false || echo true)"
+
+  # One account only: yt-dlp mixes several sources of cookies or keeps the last.
+  accounts() { ( REMOVE_FROM_WL=false COOKIES="" COOKIE_BROWSER="" YTDLP_EXTRA=(); parse_args --remove-from-wl :ytwatchlater "$@" ) >/dev/null 2>&1; }
+  run_test "--remove-from-wl accepts one source of cookies" "$(accounts && accounts -c A && accounts -b brave && accounts -- --cookies-from-browser brave && accounts -- --cookies=A && accounts -c A -- --cookies A && echo true || echo false)"
+  run_test "--remove-from-wl refuses -c A with -- --cookies B" "$(accounts -c A -- --cookies B && echo false || echo true)"
+  run_test "--remove-from-wl refuses -c with -b" "$(accounts -c A -b brave && echo false || echo true)"
+  run_test "--remove-from-wl refuses two browsers" "$(accounts -b brave -- --cookies-from-browser=firefox && echo false || echo true)"
+  run_test "--remove-from-wl refuses a file and a browser given to yt-dlp" "$(accounts -- --cookies B --cookies-from-browser chrome && echo false || echo true)"
+  run_test "--remove-from-wl refuses a Cookie header" "$(accounts -b brave -- --add-headers 'cookie: SID=x' && echo false || echo true)"
+  run_test "--remove-from-wl refuses --no-cookies" "$(accounts -c A -- --no-cookies && echo false || echo true)"
+  REMOVE_FROM_WL=true OUTPUT="" QUALITY="" COOKIES="" COOKIE_BROWSER="brave" YTDLP_EXTRA=()
+  build_ytdlp_auth_args _t
+  run_test "--remove-from-wl keeps yt-dlp's config from adding a cookies file" "$([ "${_t[0]}" = "--no-cookies" ] && echo true || echo false)"
+  COOKIES="A" COOKIE_BROWSER=""
+  build_ytdlp_auth_args _t
+  run_test "--remove-from-wl keeps yt-dlp's config from adding a browser" "$([ "${_t[0]}" = "--no-cookies-from-browser" ] && echo true || echo false)"
+  COOKIES="" REMOVE_FROM_WL=false
+
   parse_args --remove-from-wl "https://www.youtube.com/playlist?list=WL"
   run_test "parse_args sets REMOVE_FROM_WL" "$($REMOVE_FROM_WL && echo true || echo false)"
   run_test "parse_args keeps --remove-from-wl away from yt-dlp" "$([ ${#YTDLP_EXTRA[@]} -eq 0 ] && echo true || echo false)"
@@ -811,11 +868,17 @@ FAKEEOF
     "$(grep -qF -- "|--flat-playlist|-I|0|" <<< "|$ytcall|" && grep -qF -- "|https://www.youtube.com/playlist?list=WL|" <<< "|$ytcall|" && echo true || echo false)"
   run_test "the jar refresh keeps yt-dlp's stdout out of the run's output" \
     "$(! grep -q "^Watch later$" "$WLDIR/out" && echo true || echo false)"
-  YTDLP_EXTRA=(--cookies user-forwarded.txt)
-  : > "$FAKE_YTDLP_LOG"
+  # yt-dlp downloads with the file given after --: the removal uses it too.
+  YTDLP_EXTRA=(--cookies "$WLDIR/user-forwarded.txt") COOKIE_BROWSER=""
+  : > "$FAKE_YTDLP_LOG"; : > "$FAKE_LOG"
   FAKE_IDS="" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 || true
-  run_test "the jar refresh puts forwarded options after its --cookies (they win)" \
-    "$(grep -qE -- "--cookies\|$WLDIR/jar.txt\|.*\|--cookies\|user-forwarded.txt\|" <<< "$(head -1 "$FAKE_YTDLP_LOG")|" && echo true || echo false)"
+  run_test "the removal uses the --cookies file forwarded to yt-dlp" \
+    "$([ "$(head -1 "$FAKE_LOG")" = "--remove-from-wl|$WLDIR/user-forwarded.txt|$WLDIR/.snatch-archive" ] && [ ! -s "$FAKE_YTDLP_LOG" ] && echo true || echo false)"
+  COOKIES="$WLDIR/other.txt"
+  : > "$FAKE_LOG"
+  FAKE_IDS="" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
+  run_test "the removal never runs with two accounts" "$([ "$rmrc" -eq 1 ] && [ ! -s "$FAKE_LOG" ] && echo true || echo false)"
+  COOKIES="" COOKIE_BROWSER="brave" WL_COOKIE_JAR="$WLDIR/jar.txt"
   YTDLP_EXTRA=()
   : > "$FAKE_LOG"; : > "$FAKE_YTDLP_LOG"
   FAKE_YTDLP_RC=1 FAKE_IDS="aaaaaaaaaaa" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
@@ -823,12 +886,12 @@ FAKEEOF
   run_test "a failed jar refresh never calls the removal API" "$([ ! -s "$FAKE_LOG" ] && echo true || echo false)"
   run_test "a failed jar refresh says why and that the downloads are kept" \
     "$(grep -q "current YouTube session" "$WLDIR/out" && grep -q "kept in $WLDIR/" "$WLDIR/out" && echo true || echo false)"
-  COOKIES="$WLDIR/user-jar.txt" WL_COOKIE_JAR="$WLDIR/user-jar.txt"
+  COOKIES="$WLDIR/user-jar.txt" COOKIE_BROWSER="" WL_COOKIE_JAR="$WLDIR/user-jar.txt"
   : > "$FAKE_LOG"; : > "$FAKE_YTDLP_LOG"
   FAKE_YTDLP_RC=1 FAKE_IDS="aaaaaaaaaaa" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
   run_test "remove_archived_from_watch_later uses a -c file as-is (no refresh)" \
     "$([ "$rmrc" -eq 0 ] && [ ! -s "$FAKE_YTDLP_LOG" ] && [ "$(head -1 "$FAKE_LOG")" = "--remove-from-wl|$WLDIR/user-jar.txt|$WLDIR/.snatch-archive" ] && echo true || echo false)"
-  COOKIES="" WL_COOKIE_JAR="$WLDIR/jar.txt"
+  COOKIES="" COOKIE_BROWSER="brave" WL_COOKIE_JAR="$WLDIR/jar.txt"
   : > "$FAKE_LOG"
   FAKE_IDS="aaaaaaaaaaa" FAKE_RC=1 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
   run_test "remove_archived_from_watch_later fails when a removal failed" "$([ "$rmrc" -eq 1 ] && echo true || echo false)"
@@ -842,6 +905,25 @@ FAKEEOF
   export PATH="$REAL_PATH"
   unset FAKE_LOG FAKE_YTDLP_LOG
   rm -rf "$WLDIR"
+
+  # --- messages without secrets -------------------------------------------
+
+  # Both implementations, on the same text: --check-media quotes the name of a
+  # file it can't open.
+  hides() { # <text> <what must be left>
+    local said
+    said=$(node ./extract_video_url.mjs --check-media "/none/$1" 2>&1) || true
+    [ "$(redact <<< "$1")" = "$2" ] && [[ "$said" == *"/none/$2"* ]]
+  }
+  run_test "redact hides the parameters of a URL" "$(hides "https://cdn.test/a.m3u8?token=s3cret/x==&e=1#k=s3cret end" "https://cdn.test/a.m3u8?token=***&e=***#k=*** end" && echo true || echo false)"
+  run_test "redact hides a bare query" "$(hides "https://cdn.test/a.mp4?s3cret&s3cret" "https://cdn.test/a.mp4?***&***" && echo true || echo false)"
+  run_test "redact hides the credentials of a URL" "$(hides "socks5://me:s3cret@proxy.test:1/x" "socks5://***@proxy.test:1/x" && echo true || echo false)"
+  run_test "redact hides a key in the path" "$(hides "https://cdn.test/exp=12~acl=/*~hmac=s3cret/a.ts" "https://cdn.test/exp=***/*~hmac=***/a.ts" && echo true || echo false)"
+  run_test "redact hides headers" "$(hides "Authorization: Bearer s3cret" "Authorization: ***" && hides "Set-Cookie: a=s3cret" "Set-Cookie: ***" && echo true || echo false)"
+  run_test "redact keeps YouTube's ids and ordinary text" "$(hides "https://www.youtube.com/watch?v=abc&list=WL&si=s3cret" "https://www.youtube.com/watch?v=abc&list=WL&si=***" && hides "why? HTTP Error 404: Not Found" "why? HTTP Error 404: Not Found" && echo true || echo false)"
+  run_test "safe_args shows a value only for options that can't hold a secret" \
+    "$([ "$(safe_args -o my.mp4 --add-headers 'X-Key: s3cret' --password=s3cret -ps3cret --extractor-args youtube:po_token=s3cret --embed-subs -f best 'https://a.test/?k=s3cret')" \
+       = "-o my.mp4 --add-headers *** --password=*** -p*** --extractor-args *** --embed-subs -f best https://a.test/?k=***" ] && echo true || echo false)"
 
   # --- plan helpers -------------------------------------------------------
   # These decide what identity the downloader presents to the CDN, so their
@@ -877,19 +959,19 @@ PLANEOF2
 
   PLAN_JSON="/nonexistent/plan.json"
   plan_ytdlp_args _pb 0
-  run_test "plan_ytdlp_args falls back to the page referer with no plan" \
-    "$([ "${_pb[*]}" = "--referer https://site.test/watch/42" ] && echo true || echo false)"
+  run_test "plan_ytdlp_args makes up no referer with no plan" \
+    "$([ ${#_pb[@]} -eq 0 ] && echo true || echo false)"
 
   echo 'this is not json' > "$PF.bad"
   PLAN_JSON="$PF.bad"
   plan_ytdlp_args _pc 0
   run_test "plan_ytdlp_args survives a corrupt plan" \
-    "$([ "${_pc[*]}" = "--referer https://site.test/watch/42" ] && echo true || echo false)"
+    "$([ ${#_pc[@]} -eq 0 ] && echo true || echo false)"
 
   PLAN_JSON="$PF"
   plan_ytdlp_args _pd 99
-  run_test "plan_ytdlp_args falls back on an out-of-range index" \
-    "$([ "${_pd[*]}" = "--referer https://site.test/watch/42" ] && echo true || echo false)"
+  run_test "plan_ytdlp_args makes up no referer for an out-of-range index" \
+    "$([ ${#_pd[@]} -eq 0 ] && echo true || echo false)"
 
   run_test "plan_get reads a candidate field" \
     "$([ "$(plan_get 0 origin)" = "https://embed.test" ] && echo true || echo false)"
@@ -946,6 +1028,13 @@ PLANEOF2
     "$([ -z "$(cookie_header_for "https://pathy.test/public/v.mp4")" ] && echo true || echo false)"
   run_test "cookie_header_for sends within the cookie path" \
     "$(cookie_header_for "https://pathy.test/account/v.mp4" | grep -q "scoped=v" && echo true || echo false)"
+
+  run_test "cookie_header_for stops the cookie path at a folder boundary" \
+    "$([ -z "$(cookie_header_for "https://pathy.test/accountant.mp4")" ] && [ -z "$(cookie_header_for "https://pathy.test/account-2/v.mp4")" ] && echo true || echo false)"
+  run_test "cookie_header_for sends for the cookie path itself" \
+    "$(cookie_header_for "https://pathy.test/account?x=/other" | grep -q "scoped=v" && echo true || echo false)"
+  run_test "cookie_header_for reads the real host of a URL" \
+    "$([ -z "$(cookie_header_for "https://secure.test:443@evil.test/v.mp4")" ] && cookie_header_for "https://me@SECURE.test?x" | grep -q "sec=v" && echo true || echo false)"
 
   COOKIE_JAR="/nonexistent/jar.txt"
   run_test "cookie_header_for is empty with no jar" \
@@ -1007,39 +1096,59 @@ mkdir -p "$E2E/bin" "$E2E/out" "$E2E/home" "$E2E/tmp"
 cat > "$E2E/bin/yt-dlp" <<'E2EEOF'
 #!/bin/bash
 for a in "$@"; do printf '%s\n' "$a"; done >> "$E2E_YTDLP_LOG"
-echo "ERROR: Unsupported URL" >&2
-exit 1
+if [ -n "${E2E_YTDLP_OUT:-}" ]; then printf '%s\n' "$E2E_YTDLP_OUT"; fi
+echo "${E2E_YTDLP_SAYS:-ERROR: Unsupported URL}" >&2
+exit "${E2E_YTDLP_RC:-1}"
 E2EEOF
-# Writes half a file, then fails: what an interrupted ffmpeg leaves behind.
+# Writes half a video and fails, as an interrupted ffmpeg does, unless told
+# otherwise. Never the real one: only its result matters here.
 cat > "$E2E/bin/ffmpeg" <<'E2EEOF'
 #!/bin/bash
 for last in "$@"; do :; done
-printf 'half a video' > "$last"
+printf '%s\n' "$@" > "$E2E_FFMPEG_ARGS"
+cat "${E2E_FFMPEG_FILE:-$E2E_CUT}" > "$last"
+echo "${E2E_FFMPEG_SAYS:-}" >&2
 exit "${E2E_FFMPEG_RC:-1}"
 E2EEOF
+export E2E_CUT="$MEDIA/cut.mp4" E2E_FFMPEG_ARGS="$E2E/ffmpeg-args"
 chmod +x "$E2E/bin/yt-dlp" "$E2E/bin/ffmpeg"
 
 cat > "$E2E/server.mjs" <<'E2EEOF'
 import http from 'node:http';
-import { writeFileSync } from 'node:fs';
-const box = Buffer.from('0000001c667479706d703432000000006d70343269736f6d61766331', 'hex');
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const [portFile, clipFile, media] = process.argv.slice(2);
+const clip = readFileSync(clipFile);
 const server = http.createServer((req, res) => {
   const path = new URL(req.url, 'http://x').pathname;
-  if (path === '/good.mp4') { res.setHeader('content-type', 'video/mp4'); return res.end(Buffer.concat([box, Buffer.alloc(4096)])); }
-  if (path === '/json.mp4') { res.setHeader('content-type', 'application/json'); return res.end('{"error":"expired"}'); }
+  writeFileSync(portFile + '.headers', JSON.stringify(req.headers));
+  if (path === '/good.mp4' || path === '/foobar.mp4') { res.setHeader('content-type', 'video/mp4'); return res.end(clip); }
   if (path === '/empty.mp4') return res.end();
-  if (path === '/cut.mp4') { res.setHeader('content-length', '100000'); res.write(box); return setTimeout(() => res.destroy(), 100); }
+  if (path === '/cut.mp4') { res.setHeader('content-length', clip.length); res.write(clip.subarray(0, 2000)); return setTimeout(() => res.destroy(), 100); }
+  // The rest is served as it is, under the name of a video.
+  const file = media + path.replace('/served-', '/');
+  if (path.startsWith('/served-') && existsSync(file)) { res.setHeader('content-type', 'video/mp4'); return res.end(readFileSync(file)); }
   res.statusCode = 404; res.setHeader('content-type', 'application/octet-stream'); res.end(Buffer.from([1, 2, 3, 4]));
 });
-server.listen(0, '127.0.0.1', () => writeFileSync(process.argv[2], String(server.address().port)));
+server.listen(0, '127.0.0.1', () => writeFileSync(portFile, String(server.address().port)));
 E2EEOF
-node "$E2E/server.mjs" "$E2E/port" & E2E_SERVER=$!
-trap 'rm -f "$FUNC_RESULTS"; kill "$E2E_SERVER" 2>/dev/null; rm -rf "$E2E"' EXIT
+node "$E2E/server.mjs" "$E2E/port" "$CLIP" "$MEDIA" & E2E_SERVER=$!
+trap 'rm -f "$FUNC_RESULTS"; kill "$E2E_SERVER" 2>/dev/null; rm -rf "$E2E" "$MEDIA"' EXIT
 for _ in $(seq 1 100); do [ -s "$E2E/port" ] && break; sleep 0.05; done
 E2E_BASE="http://127.0.0.1:$(cat "$E2E/port")"
 
+# The extractor downloads its ad blocklist: not here.
+cat > "$E2E/offline.cjs" <<'E2EEOF'
+const { fetch } = globalThis;
+globalThis.fetch = async (url, ...rest) => {
+  if (new URL(url).hostname !== '127.0.0.1') throw new Error('no network in the tests');
+  return fetch(url, ...rest);
+};
+E2EEOF
+
 # A browser that only knows how to fail: every CDP command succeeds with an
-# empty result, and Page.navigate answers with FAKE_NAV_ERROR.
+# empty result, and Page.navigate answers with FAKE_NAV_ERROR, or is refused with
+# FAKE_NAV_REFUSED. FAKE_EVENTS (a JSON list) are sent just before that answer,
+# and FAKE_DOM is what the page's own scripts find in it.
 cat > "$E2E/chrome" <<E2EEOF
 #!/usr/bin/env node
 const { WebSocketServer } = require('$E2E_ROOT/node_modules/ws');
@@ -1064,7 +1173,14 @@ wss.on('connection', (ws) => ws.on('message', (data) => {
   const result = method === 'Target.createTarget' ? { targetId: 't' }
     : method === 'Target.attachToTarget' ? { sessionId: 's' }
     : method === 'Page.navigate' ? { frameId: 'f', errorText: process.env.FAKE_NAV_ERROR }
+    : method === 'Runtime.evaluate' && process.env.FAKE_DOM && data.includes('IFRAME:') ? { result: { value: process.env.FAKE_DOM } }
     : {};
+  if (method === 'Page.navigate') {
+    for (const event of JSON.parse(process.env.FAKE_EVENTS || '[]')) ws.send(JSON.stringify({ ...event, sessionId }));
+    if (process.env.FAKE_NAV_REFUSED) {
+      return ws.send(JSON.stringify({ id, sessionId, error: { code: -32000, message: process.env.FAKE_NAV_REFUSED } }));
+    }
+  }
   ws.send(JSON.stringify({ id, result, sessionId }));
 }));
 E2EEOF
@@ -1075,19 +1191,21 @@ e2e_run() {
   set +e
   ( cd "$E2E/out" && env HOME="$E2E/home" TMPDIR="$E2E/tmp" PATH="${E2E_PATH:-$E2E/bin:$PATH}" \
       E2E_YTDLP_LOG="$E2E/ytdlp" EXTRACT_TIMEOUT=300 \
+      NODE_OPTIONS="--require=$E2E/offline.cjs" \
       SNATCH_CHROME="${E2E_CHROME:-$E2E/chrome}" \
-      bash "$E2E_ROOT/download.sh" "$@" ) > "$E2E/log" 2>&1
+      bash "${E2E_SCRIPT:-$E2E_ROOT/download.sh}" "$@" ) > "$E2E/log" 2>&1
   E2E_RC=$?
   set -e
 }
 
 # e2e_download <url> [yt-dlp options...] — only the download step, as after a
-# successful extraction.
+# successful extraction. E2E_PLAN and E2E_JAR stand for what it left.
 e2e_download() {
   set +e
   ( SNATCH_SOURCE_ONLY=1 . "$E2E_ROOT/download.sh"; set +e
     YTDLP_EXTRA=("${@:2}")
-    cd "$E2E/out" && PATH="$E2E/bin:$PATH" E2E_YTDLP_LOG="$E2E/ytdlp" \
+    PLAN_JSON="${E2E_PLAN:-}" COOKIE_JAR="${E2E_JAR:-}"
+    cd "$E2E/out" && PATH="${E2E_PATH:-$E2E/bin:$PATH}" E2E_YTDLP_LOG="$E2E/ytdlp" \
       URL="$1" OUTPUT="${E2E_OUTPUT-clip}" download_extracted_url "$1" 0 ) > "$E2E/log" 2>&1
   E2E_RC=$?
   set -e
@@ -1101,29 +1219,74 @@ e2e_check() {
   fi
 }
 
-e2e_download "$E2E_BASE/good.mp4"
-e2e_check "curl fallback saves a real video" \
-  '[ "$E2E_RC" -eq 0 ] && [ "$(wc -c < "$E2E/out/clip.mp4")" -eq 4124 ]'
-e2e_check "curl fallback leaves no temporary file" '[ "$(ls "$E2E/out" | wc -l)" -eq 1 ]'
-
-# A failed download must neither pass for a video nor cost the user the file
-# that was already there under that name.
-for bad in missing json empty cut; do
-  echo precious > "$E2E/out/clip.mp4"
-  e2e_download "$E2E_BASE/$bad.mp4"
-  e2e_check "curl fallback fails on a $bad response" '[ "$E2E_RC" -ne 0 ]'
-  e2e_check "curl fallback keeps the existing file on a $bad response" \
-    '[ "$(cat "$E2E/out/clip.mp4")" = precious ] && [ "$(ls "$E2E/out" | wc -l)" -eq 1 ]'
+# Everything a run without Homebrew, and without ffprobe, can use.
+mkdir -p "$E2E/nobrew"
+for tool in bash env node sed grep awk cat rm mktemp uname dirname head tail tee tr chmod plutil curl mkdir mv ls; do
+  if command -v "$tool" >/dev/null; then ln -sf "$(command -v "$tool")" "$E2E/nobrew/$tool"; fi
 done
-e2e_download "$E2E_BASE/live.m3u8"
-e2e_check "a failed ffmpeg fallback fails" '[ "$E2E_RC" -ne 0 ]'
-e2e_check "a failed ffmpeg fallback leaves no partial video, and keeps the existing file" \
-  '[ "$(cat "$E2E/out/clip.mp4")" = precious ] && [ "$(ls "$E2E/out" | wc -l)" -eq 1 ]'
-E2E_FFMPEG_RC=0; export E2E_FFMPEG_RC
-e2e_download "$E2E_BASE/live.m3u8"
-e2e_check "a finished ffmpeg fallback lands under the requested name" \
-  '[ "$E2E_RC" -eq 0 ] && [ "$(cat "$E2E/out/clip.mp4")" = "half a video" ] && [ "$(ls "$E2E/out" | wc -l)" -eq 1 ]'
-unset E2E_FFMPEG_RC
+
+# A failed download must neither pass for a video nor cost the user a file that
+# was there before: neither the one it would replace, nor any other.
+precious() {
+  rm -rf "$E2E/out/"*
+  echo precious > "$E2E/out/clip.mp4"; echo mine > "$E2E/out/clip.part.mp4"
+}
+kept='[ "$(cat "$E2E/out/clip.mp4")" = precious ] && [ "$(cat "$E2E/out/clip.part.mp4")" = mine ] && [ "$(ls -A "$E2E/out" | wc -l)" -eq 2 ]'
+replaced='cmp -s "$CLIP" "$E2E/out/clip.mp4" && [ "$(cat "$E2E/out/clip.part.mp4")" = mine ] && [ "$(ls -A "$E2E/out" | wc -l)" -eq 2 ]'
+
+# Checked with ffprobe when this machine has it, and always without.
+for probe in "this machine's tools" "no ffprobe"; do
+  if [ "$probe" = "no ffprobe" ]; then E2E_PATH="$E2E/bin:$E2E/nobrew"; fi
+  precious
+  e2e_download "$E2E_BASE/good.mp4"
+  e2e_check "curl fallback saves a real video ($probe)" '[ "$E2E_RC" -eq 0 ] && '"$replaced"
+  for bad in missing empty cut served-header served-zeros served-cut served-page served-json served-image; do
+    precious
+    e2e_download "$E2E_BASE/$bad.mp4"
+    e2e_check "curl fallback fails on a $bad response, existing files kept ($probe)" '[ "$E2E_RC" -ne 0 ] && '"$kept"
+  done
+
+  precious
+  e2e_download "$E2E_BASE/live.m3u8"
+  e2e_check "a failed ffmpeg fallback fails, existing files kept ($probe)" '[ "$E2E_RC" -ne 0 ] && '"$kept"
+  export E2E_FFMPEG_RC=0
+  for bad in /dev/null "$MEDIA/header.mp4" "$MEDIA/cut.mp4" "$MEDIA/image.mp4"; do
+    precious
+    E2E_FFMPEG_FILE="$bad"; export E2E_FFMPEG_FILE
+    e2e_download "$E2E_BASE/live.m3u8"
+    e2e_check "ffmpeg exiting 0 with ${bad##*/} is a failure, existing files kept ($probe)" '[ "$E2E_RC" -ne 0 ] && '"$kept"
+  done
+  precious
+  E2E_FFMPEG_FILE="$CLIP"
+  e2e_download "$E2E_BASE/live.m3u8"
+  e2e_check "a finished ffmpeg fallback replaces the file ($probe)" '[ "$E2E_RC" -eq 0 ] && '"$replaced"
+  precious
+  export E2E_FFMPEG_SAYS="[hls @ 0x1] Failed to open segment 1 of playlist 0"
+  e2e_download "$E2E_BASE/live.m3u8"
+  e2e_check "a stream with missing segments is a failure, existing files kept ($probe)" '[ "$E2E_RC" -ne 0 ] && '"$kept"
+  unset E2E_FFMPEG_SAYS E2E_FFMPEG_FILE E2E_FFMPEG_RC
+done
+unset E2E_PATH
+rm -rf "$E2E/out/"*
+mkdir "$E2E/out/clip.mp4"
+e2e_download "$E2E_BASE/good.mp4"
+e2e_check "a folder under the video's name is refused, and left empty" \
+  '[ "$E2E_RC" -ne 0 ] && [ -z "$(ls -A "$E2E/out/clip.mp4")" ]'
+rm -rf "$E2E/out/"*
+
+# The fallbacks replay what the browser sent, and nothing more.
+printf '{"user_agent":"UA/1.0","candidates":[{"url":"x","referer":"","origin":"","ytdlp_args":["--user-agent","UA/1.0"]}]}' > "$E2E/plan"
+printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/foo\tFALSE\t0\tscoped\ts3cret\n127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tv1\n' > "$E2E/jar"
+E2E_PLAN="$E2E/plan" E2E_JAR="$E2E/jar"
+e2e_download "$E2E_BASE/foobar.mp4"
+e2e_check "curl sends the cookies of the page, not those of another path" \
+  '[ "$E2E_RC" -eq 0 ] && grep -q "\"cookie\":\"session=v1\"" "$E2E/port.headers"'
+e2e_check "curl sends no Referer when the browser sent none" '! grep -qi referer "$E2E/port.headers"'
+: > "$E2E/ytdlp"
+e2e_download "$E2E_BASE/foobar.m3u8"
+e2e_check "ffmpeg gets no Referer when the browser sent none, and only the right cookies" \
+  '! grep -qi "referer" "$E2E/ffmpeg-args" "$E2E/ytdlp" && grep -q "Cookie: session=v1" "$E2E/ffmpeg-args" && ! grep -q s3cret "$E2E/ffmpeg-args"'
+unset E2E_PLAN E2E_JAR
 rm -f "$E2E/out/"*
 E2E_OUTPUT="new folder/it's 100% été" 
 e2e_download "$E2E_BASE/good.mp4"
@@ -1167,7 +1330,30 @@ e2e_check "a page that can't be opened is reported as such" \
 e2e_run -n "$E2E_BASE/watch"
 e2e_check "a page that can't be opened is reported as such in dry-run" \
   '[ "$E2E_RC" -eq 1 ] && grep -q "ERR_NAME_NOT_RESOLVED" "$E2E/log" && ! grep -q "No video URL found" "$E2E/log"'
-export FAKE_LATE_WRITES=1
+unset FAKE_NAV_ERROR
+export FAKE_NAV_REFUSED="Cannot navigate to invalid URL"
+e2e_run "$E2E_BASE/watch"
+e2e_check "a navigation the browser refuses is reported as such" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "could not be opened (Cannot navigate" "$E2E/log" && ! grep -q "No video URL found" "$E2E/log"'
+unset FAKE_NAV_REFUSED
+# page_answer <url> <status> — the events of a page answering that status.
+page_answer() {
+  printf '[{"method":"Network.responseReceived","params":{"type":"Document","frameId":"f","requestId":"1","response":{"url":"%s","status":%s,"headers":{"content-type":"text/html"}}}}]' "$1" "$2"
+}
+FAKE_EVENTS=$(page_answer "$E2E_BASE/watch" 503); export FAKE_EVENTS
+for mode in "" -n; do
+  e2e_run ${mode:+"$mode"} "$E2E_BASE/watch"
+  e2e_check "a page answering 503 is an outage, not a page without a video${mode:+ ($mode)}" \
+    '[ "$E2E_RC" -eq 1 ] && grep -q "answered HTTP 503" "$E2E/log" && ! grep -q "No video URL found" "$E2E/log"'
+done
+# The page is fine, but its player is down.
+FAKE_EVENTS=$(page_answer "https://embed.test/e/abc" 502)
+export FAKE_DOM='["IFRAME:https://embed.test/e/abc"]'
+e2e_run "$E2E_BASE/watch"
+e2e_check "a player that is down is reported as such" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "embedded player answered HTTP 502" "$E2E/log"'
+unset FAKE_EVENTS FAKE_DOM
+export FAKE_NAV_ERROR=net::ERR_NAME_NOT_RESOLVED FAKE_LATE_WRITES=1
 e2e_run "$E2E_BASE/watch"
 unset FAKE_LATE_WRITES
 sleep 1
@@ -1183,11 +1369,79 @@ e2e_check "SNATCH_CHROME pointing nowhere is reported" \
   '[ "$E2E_RC" -eq 1 ] && grep -q "SNATCH_CHROME" "$E2E/log" && ! grep -q "No video URL found" "$E2E/log"'
 unset E2E_CHROME
 
-# Homebrew is only needed to install something.
-mkdir -p "$E2E/nobrew"
-for tool in bash env node sed grep awk cat rm mktemp uname dirname head tail tee tr chmod plutil file curl mkdir mv ls; do
-  if command -v "$tool" >/dev/null; then ln -sf "$(command -v "$tool")" "$E2E/nobrew/$tool"; fi
+# What the browser sent for the video is what the command replays.
+# video_request <requestWillBeSent extras> <ExtraInfo headers, or nothing>
+video_request() {
+  printf '[{"method":"Network.requestWillBeSent","params":{"requestId":"9","documentURL":"https://embed.test/e/x?key=dummy","request":{"url":"https://cdn.test/v.mp4?token=t0ken","headers":{}%s}}}' "$1"
+  if [ -n "${2:-}" ]; then printf ',{"method":"Network.requestWillBeSentExtraInfo","params":{"requestId":"9","headers":%s}}' "$2"; fi
+  printf ']'
+}
+export FAKE_EVENTS
+FAKE_EVENTS=$(video_request "" "{}")
+e2e_run -n "$E2E_BASE/watch"
+e2e_check "no Referer and no Origin are made up when the browser sent none" \
+  '[ "$E2E_RC" -eq 0 ] && grep -q "^yt-dlp .*cdn.test" "$E2E/log" && grep -q "\"referer\": \"\"" "$E2E/log" && ! grep -qE -- "--referer|Origin:" "$E2E/log"'
+FAKE_EVENTS=$(video_request "" '{"referer":"https://embed.test/"}')
+e2e_run -n "$E2E_BASE/watch"
+e2e_check "the Referer the browser sent is kept, and no Origin added to it" \
+  '[ "$E2E_RC" -eq 0 ] && grep -q -- "--referer. .https://embed.test/. " "$E2E/log" && ! grep -q "Origin:" "$E2E/log"'
+FAKE_EVENTS=$(video_request "")
+e2e_run -n "$E2E_BASE/watch"
+e2e_check "an unseen Referer is the one browsers send to another host: the origin only" \
+  '[ "$E2E_RC" -eq 0 ] && grep -q -- "--referer. .https://embed.test/. " "$E2E/log" && ! grep -q "referer.*key=dummy" "$E2E/log"'
+FAKE_EVENTS=$(video_request ',"referrerPolicy":"no-referrer"')
+e2e_run -n "$E2E_BASE/watch"
+e2e_check "an unseen Referer respects the page's no-referrer policy" \
+  '[ "$E2E_RC" -eq 0 ] && ! grep -qE -- "--referer|Origin:" "$E2E/log"'
+
+# Nothing said on screen holds a key, even in verbose mode.
+FAKE_EVENTS=$(video_request "" '{"referer":"https://embed.test/?k=t0ken"}')
+e2e_run -d "$E2E_BASE/watch?key=t0ken"
+e2e_check "a failed run shows no key of a URL, even with -d" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "Found video: https://cdn.test/v.mp4?token=" "$E2E/log" && grep -q "Extracted URLs" "$E2E/log" && ! grep -q t0ken "$E2E/log"'
+unset FAKE_EVENTS
+for mode in "" -d -n; do
+  E2E_YTDLP_RC=2 E2E_YTDLP_SAYS="yt-dlp: error: no such option: --typo" \
+    e2e_run ${mode:+"$mode"} "$E2E_BASE/watch" -- --add-headers 'Authorization:Bearer t0ken' --video-password t0ken --typo
+  e2e_check "a rejected option shows no header or password ${mode:+($mode)}" \
+    '[ "$E2E_RC" -eq 1 ] && grep -q "Forwarded to yt-dlp: --add-headers \*\*\* --video-password \*\*\* --typo" "$E2E/log" && ! grep -q t0ken "$E2E/log"'
 done
+e2e_run --add-headers Authorization: Bearer t0ken "$E2E_BASE/watch"
+e2e_check "an unquoted header is refused without being shown" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "one URL" "$E2E/log" && ! grep -q t0ken "$E2E/log"'
+e2e_run -c "SID=t0ken" "$E2E_BASE/watch"
+e2e_check "cookies given instead of a file are refused without being shown" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "cookies file" "$E2E/log" && ! grep -q t0ken "$E2E/log"'
+
+# Some URLs, then an error: not a success.
+export E2E_YTDLP_OUT="https://cdn.test/one" E2E_YTDLP_SAYS="ERROR: [youtube] b: HTTP Error 503"
+for page in "https://www.youtube.com/watch?v=a" "https://www.youtube.com/playlist?list=PLx" "$E2E_BASE/watch"; do
+  e2e_run -n "$page"
+  e2e_check "a dry-run yt-dlp didn't finish prints what it has and fails (${page##*/})" \
+    '[ "$E2E_RC" -eq 1 ] && grep -q "^https://cdn.test/one" "$E2E/log" && grep -q "Incomplete: .*1 URL" "$E2E/log" && grep -q "HTTP Error 503" "$E2E/log"'
+done
+E2E_YTDLP_RC=0 e2e_run -n "https://www.youtube.com/watch?v=a"
+e2e_check "a dry-run that worked still exits 0" '[ "$E2E_RC" -eq 0 ] && ! grep -q Incomplete "$E2E/log"'
+unset E2E_YTDLP_OUT E2E_YTDLP_SAYS
+mkdir "$E2E/dying"
+cp "$E2E_ROOT/download.sh" "$E2E/dying/"; ln -s "$E2E_ROOT/node_modules" "$E2E/dying/node_modules"
+echo 'console.log("https://cdn.test/one.mp4"); process.exitCode = 1;' > "$E2E/dying/extract_video_url.mjs"
+E2E_SCRIPT="$E2E/dying/download.sh"
+e2e_run -n "$E2E_BASE/watch"
+e2e_check "a dry-run whose extractor died prints what it has and fails" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "^https://cdn.test/one.mp4" "$E2E/log" && grep -q "Incomplete" "$E2E/log"'
+unset E2E_SCRIPT
+
+# The account that downloads is the one that loses its Watch Later videos.
+: > "$E2E/ytdlp"
+e2e_run --remove-from-wl -c "$E2E/jar" :ytwatchlater -- --cookies "$E2E/plan"
+e2e_check "--remove-from-wl with two cookies files stops before any request" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "one single account" "$E2E/log" && [ ! -s "$E2E/ytdlp" ]'
+e2e_run --remove-from-wl 'https://www.youtube.com/playlist?list=LL#?list=WL'
+e2e_check "--remove-from-wl is not authorised by a fragment" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "only works on your Watch Later" "$E2E/log" && [ ! -s "$E2E/ytdlp" ]'
+
+# Homebrew is only needed to install something.
 E2E_PATH="$E2E/bin:$E2E/nobrew"
 e2e_run "$E2E_BASE/watch"
 e2e_check "Homebrew is not required when every dependency is there" \

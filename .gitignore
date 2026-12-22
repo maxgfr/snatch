@@ -4,4 +4,5 @@ node_modules/
 *.webm
 *.ts
 !extract_video_url.mjs
+!fixtures/clip.mp4
 .DS_Store

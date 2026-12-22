@@ -6,7 +6,9 @@ Two files: a bash orchestrator and a Node.js CDP extractor.
 
 ### `download.sh` — Main CLI
 - `VERSION` at top (bumped by semantic-release via `.version-hook.sh`)
-- Deps auto-installed via brew: `node`, `ffmpeg`, `yt-dlp`
+- Deps auto-installed via brew: `node`, `ffmpeg`, `yt-dlp`. Homebrew itself is only required when one of them is missing
+- **Must run on Bash 3.2** (stock macOS `/bin/bash`): no `local -n` (use `set_array`), no `mapfile`/`declare -A`, and an array that can be empty is expanded as `${arr[@]+"${arr[@]}"}`. CI runs `test.sh` a second time with `/bin/bash`
+- The curl and ffmpeg fallbacks write to `<name>.part.mp4` and move it into place only once it is a complete media file, so a failure never leaves or overwrites `<name>.mp4`
 - Flags: `-o/--output` (a folder for playlists), `-q/--quality`, `-c/--cookies`, `-b/--browser`, `-n/--dry-run`, `-a/--all-servers`, `-i/--interactive`, `--remove-from-wl`, `-d/--verbose`, `-h/--help`, `-v/--version`
 - All options requiring a value have safe `$# -lt 2` check
 - **yt-dlp passthrough** (`YTDLP_EXTRA`): everything after `--` is forwarded verbatim. An unknown option is forwarded too, and the next token counts as its value unless it starts with `-` or contains `://`. yt-dlp exits 2 on an option error: snatch stops there (`ytdlp_bad_options`) instead of falling back to CDP

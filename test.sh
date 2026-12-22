@@ -433,7 +433,7 @@ assert_output "SAPISIDHASH without a user session id has no _u part" "^ok$" \
 
 # Past the first page (continuation), archived ids the page doesn't show are
 # still attempted; batches hold 25 videos.
-mapfile -t WL_MANY < <(for i in $(seq -w 1 30); do echo "vid${i}xxxxxx"; done)
+WL_MANY=(); for i in $(seq -w 1 30); do WL_MANY+=("vid${i}xxxxxx"); done
 wl_page "$WL_TMP/long.html" "{$CFG_BASE}" yes "${WL_MANY[@]}"
 { printf 'youtube %s\n' "${WL_MANY[@]}"; echo 'youtube vidZZZZZZZZ'; } > "$WL_TMP/long-archive"
 wl_run long "$WL_TMP/jar.txt" "$WL_TMP/long-archive" "$WL_TMP/long.html"
@@ -991,6 +991,193 @@ if [ -f "$FUNC_RESULTS" ] && [ -s "$FUNC_RESULTS" ]; then
   PASS=$((PASS + sp))
   FAIL=$((FAIL + sf))
 fi
+
+# --- Whole runs with stand-in tools -----------------------------------------
+# yt-dlp is a stub that always fails (as on a site it doesn't know), ffmpeg and
+# brew are stubs, curl and node are real, and the "site" is a server on
+# loopback. SNATCH_CHROME points at a node script that speaks just enough CDP,
+# so no browser and no network are needed.
+
+echo ""
+echo "-- whole runs with stand-in tools --"
+
+E2E=$(mktemp -d)
+E2E_ROOT="$PWD"
+mkdir -p "$E2E/bin" "$E2E/out" "$E2E/home" "$E2E/tmp"
+cat > "$E2E/bin/yt-dlp" <<'E2EEOF'
+#!/bin/bash
+for a in "$@"; do printf '%s\n' "$a"; done >> "$E2E_YTDLP_LOG"
+echo "ERROR: Unsupported URL" >&2
+exit 1
+E2EEOF
+# Writes half a file, then fails: what an interrupted ffmpeg leaves behind.
+cat > "$E2E/bin/ffmpeg" <<'E2EEOF'
+#!/bin/bash
+for last in "$@"; do :; done
+printf 'half a video' > "$last"
+exit "${E2E_FFMPEG_RC:-1}"
+E2EEOF
+chmod +x "$E2E/bin/yt-dlp" "$E2E/bin/ffmpeg"
+
+cat > "$E2E/server.mjs" <<'E2EEOF'
+import http from 'node:http';
+import { writeFileSync } from 'node:fs';
+const box = Buffer.from('0000001c667479706d703432000000006d70343269736f6d61766331', 'hex');
+const server = http.createServer((req, res) => {
+  const path = new URL(req.url, 'http://x').pathname;
+  if (path === '/good.mp4') { res.setHeader('content-type', 'video/mp4'); return res.end(Buffer.concat([box, Buffer.alloc(4096)])); }
+  if (path === '/json.mp4') { res.setHeader('content-type', 'application/json'); return res.end('{"error":"expired"}'); }
+  if (path === '/empty.mp4') return res.end();
+  if (path === '/cut.mp4') { res.setHeader('content-length', '100000'); res.write(box); return setTimeout(() => res.destroy(), 100); }
+  res.statusCode = 404; res.setHeader('content-type', 'application/octet-stream'); res.end(Buffer.from([1, 2, 3, 4]));
+});
+server.listen(0, '127.0.0.1', () => writeFileSync(process.argv[2], String(server.address().port)));
+E2EEOF
+node "$E2E/server.mjs" "$E2E/port" & E2E_SERVER=$!
+trap 'rm -f "$FUNC_RESULTS"; kill "$E2E_SERVER" 2>/dev/null; rm -rf "$E2E"' EXIT
+for _ in $(seq 1 100); do [ -s "$E2E/port" ] && break; sleep 0.05; done
+E2E_BASE="http://127.0.0.1:$(cat "$E2E/port")"
+
+# A browser that only knows how to fail: every CDP command succeeds with an
+# empty result, and Page.navigate answers with FAKE_NAV_ERROR.
+cat > "$E2E/chrome" <<E2EEOF
+#!/usr/bin/env node
+const { WebSocketServer } = require('$E2E_ROOT/node_modules/ws');
+const server = require('node:http').createServer((req, res) =>
+  res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:' + server.address().port + '/devtools' })));
+const wss = new WebSocketServer({ server });
+server.listen(0, '127.0.0.1', () =>
+  console.error('DevTools listening on ws://127.0.0.1:' + server.address().port + '/devtools'));
+// Chrome's helpers go on writing to the profile for a moment after the kill.
+const lateWrites = () => {
+  const { existsSync, mkdirSync } = require('node:fs');
+  const dir = process.argv.find((a) => a.startsWith('--user-data-dir=')).split('=')[1] + '/Default';
+  mkdirSync(dir, { recursive: true });
+  require('node:child_process').spawn('/bin/sh', ['-c',
+    'i=0; while [ \$i -lt 3000 ]; do echo > "\$0/\$i" || exit; i=\$((i + 1)); done', dir],
+    { detached: true, stdio: 'ignore' }).unref();
+  while (!existsSync(dir + '/200'));
+};
+wss.on('connection', (ws) => ws.on('message', (data) => {
+  const { id, method, sessionId } = JSON.parse(data);
+  if (method === 'Page.navigate' && process.env.FAKE_LATE_WRITES) lateWrites();
+  const result = method === 'Target.createTarget' ? { targetId: 't' }
+    : method === 'Target.attachToTarget' ? { sessionId: 's' }
+    : method === 'Page.navigate' ? { frameId: 'f', errorText: process.env.FAKE_NAV_ERROR }
+    : {};
+  ws.send(JSON.stringify({ id, result, sessionId }));
+}));
+E2EEOF
+chmod +x "$E2E/chrome"
+
+# e2e_run <args...> — snatch in $E2E/out; output in $E2E/log, status in E2E_RC.
+e2e_run() {
+  set +e
+  ( cd "$E2E/out" && env HOME="$E2E/home" TMPDIR="$E2E/tmp" PATH="${E2E_PATH:-$E2E/bin:$PATH}" \
+      E2E_YTDLP_LOG="$E2E/ytdlp" EXTRACT_TIMEOUT=300 \
+      SNATCH_CHROME="${E2E_CHROME:-$E2E/chrome}" \
+      bash "$E2E_ROOT/download.sh" "$@" ) > "$E2E/log" 2>&1
+  E2E_RC=$?
+  set -e
+}
+
+# e2e_download <url> — only the download step, as after a successful extraction.
+e2e_download() {
+  set +e
+  ( SNATCH_SOURCE_ONLY=1 . "$E2E_ROOT/download.sh"; set +e
+    cd "$E2E/out" && PATH="$E2E/bin:$PATH" E2E_YTDLP_LOG="$E2E/ytdlp" \
+      URL="$1" OUTPUT="${E2E_OUTPUT-clip}" download_extracted_url "$1" 0 ) > "$E2E/log" 2>&1
+  E2E_RC=$?
+  set -e
+}
+
+e2e_check() {
+  if eval "$2"; then
+    echo -e "${GREEN}PASS${NC} $1"; PASS=$((PASS + 1))
+  else
+    echo -e "${RED}FAIL${NC} $1"; FAIL=$((FAIL + 1)); sed 's/^/    /' "$E2E/log"
+  fi
+}
+
+e2e_download "$E2E_BASE/good.mp4"
+e2e_check "curl fallback saves a real video" \
+  '[ "$E2E_RC" -eq 0 ] && [ "$(wc -c < "$E2E/out/clip.mp4")" -eq 4124 ]'
+e2e_check "curl fallback leaves no temporary file" '[ "$(ls "$E2E/out" | wc -l)" -eq 1 ]'
+
+# A failed download must neither pass for a video nor cost the user the file
+# that was already there under that name.
+for bad in missing json empty cut; do
+  echo precious > "$E2E/out/clip.mp4"
+  e2e_download "$E2E_BASE/$bad.mp4"
+  e2e_check "curl fallback fails on a $bad response" '[ "$E2E_RC" -ne 0 ]'
+  e2e_check "curl fallback keeps the existing file on a $bad response" \
+    '[ "$(cat "$E2E/out/clip.mp4")" = precious ] && [ "$(ls "$E2E/out" | wc -l)" -eq 1 ]'
+done
+e2e_download "$E2E_BASE/live.m3u8"
+e2e_check "a failed ffmpeg fallback fails" '[ "$E2E_RC" -ne 0 ]'
+e2e_check "a failed ffmpeg fallback leaves no partial video, and keeps the existing file" \
+  '[ "$(cat "$E2E/out/clip.mp4")" = precious ] && [ "$(ls "$E2E/out" | wc -l)" -eq 1 ]'
+E2E_FFMPEG_RC=0; export E2E_FFMPEG_RC
+e2e_download "$E2E_BASE/live.m3u8"
+e2e_check "a finished ffmpeg fallback lands under the requested name" \
+  '[ "$E2E_RC" -eq 0 ] && [ "$(cat "$E2E/out/clip.mp4")" = "half a video" ] && [ "$(ls "$E2E/out" | wc -l)" -eq 1 ]'
+unset E2E_FFMPEG_RC
+rm -f "$E2E/out/"*
+E2E_OUTPUT="new folder/it's 100% été" 
+e2e_download "$E2E_BASE/good.mp4"
+e2e_check "curl fallback creates the -o folder, as yt-dlp does" \
+  "[ \"\$E2E_RC\" -eq 0 ] && [ -s \"\$E2E/out/new folder/it's 100% été.mp4\" ]"
+unset E2E_OUTPUT
+rm -rf "$E2E/out/"*
+
+# yt-dlp would create a missing cookies file and carry on signed out.
+: > "$E2E/ytdlp"
+e2e_run -c typo.txt "$E2E_BASE/watch"
+e2e_check "-c with a missing file is refused by name, before yt-dlp runs" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "Cookies file not found: typo.txt" "$E2E/log" && [ ! -s "$E2E/ytdlp" ]'
+
+e2e_run "$E2E_BASE/one" "$E2E_BASE/two"
+e2e_check "a second URL is refused, not silently preferred to the first" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "one URL" "$E2E/log" && [ ! -s "$E2E/ytdlp" ]'
+
+# An outage is not "this page has no video".
+export FAKE_NAV_ERROR=net::ERR_NAME_NOT_RESOLVED
+e2e_run "$E2E_BASE/watch"
+e2e_check "a page that can't be opened is reported as such" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "ERR_NAME_NOT_RESOLVED" "$E2E/log" && ! grep -q "No video URL found" "$E2E/log"'
+e2e_run -n "$E2E_BASE/watch"
+e2e_check "a page that can't be opened is reported as such in dry-run" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "ERR_NAME_NOT_RESOLVED" "$E2E/log" && ! grep -q "No video URL found" "$E2E/log"'
+export FAKE_LATE_WRITES=1
+e2e_run "$E2E_BASE/watch"
+unset FAKE_LATE_WRITES
+sleep 1
+e2e_check "the browser profile (cookies included) is removed even while it is being written" \
+  '! ls -d "$E2E/tmp/snatch-chrome-"* >/dev/null 2>&1'
+unset FAKE_NAV_ERROR
+e2e_run "$E2E_BASE/watch"
+e2e_check "a page without a video still says so" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "No video URL found" "$E2E/log"'
+E2E_CHROME="$E2E/no-such-browser"
+e2e_run "$E2E_BASE/watch"
+e2e_check "SNATCH_CHROME pointing nowhere is reported" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "SNATCH_CHROME" "$E2E/log" && ! grep -q "No video URL found" "$E2E/log"'
+unset E2E_CHROME
+
+# Homebrew is only needed to install something.
+mkdir -p "$E2E/nobrew"
+for tool in bash env node sed grep awk cat rm mktemp uname dirname head tail tee tr chmod plutil file curl mkdir mv ls; do
+  if command -v "$tool" >/dev/null; then ln -sf "$(command -v "$tool")" "$E2E/nobrew/$tool"; fi
+done
+E2E_PATH="$E2E/bin:$E2E/nobrew"
+e2e_run "$E2E_BASE/watch"
+e2e_check "Homebrew is not required when every dependency is there" \
+  '! grep -q "Homebrew not found" "$E2E/log" && grep -q "No video URL found" "$E2E/log"'
+mv "$E2E/bin/ffmpeg" "$E2E/ffmpeg.off"
+e2e_run "$E2E_BASE/watch"
+e2e_check "without Homebrew, a missing dependency is named" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "ffmpeg" "$E2E/log"'
+unset E2E_PATH
 
 # --- Summary ---------------------------------------------------------------
 

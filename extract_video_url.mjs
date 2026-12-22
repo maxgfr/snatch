@@ -609,8 +609,9 @@ class CDPClient {
 // --- Find Chrome/Chromium -------------------------------------------------
 
 function findChrome() {
-  if (process.env.SNATCH_CHROME && existsSync(process.env.SNATCH_CHROME)) {
-    return process.env.SNATCH_CHROME;
+  if (process.env.SNATCH_CHROME) {
+    if (existsSync(process.env.SNATCH_CHROME)) return process.env.SNATCH_CHROME;
+    throw new Error(`SNATCH_CHROME is set to ${process.env.SNATCH_CHROME}, which does not exist`);
   }
   // Browser priority: prefer browsers without built-in content blockers that
   // flag streaming-embed hosts. Brave's Shields can't be disabled via CLI,
@@ -1584,6 +1585,7 @@ async function extract() {
   });
 
   // Navigate to URL
+  let navigationError = '';
   debug('Navigating to:', url, REFERER ? `(referrer: ${REFERER})` : '');
   try {
     // Pass referrer ONLY on the top-level navigation. Chrome/Chromium will
@@ -1592,10 +1594,18 @@ async function extract() {
     // would do when the iframe was loaded from its parent page).
     const navParams = { url };
     if (REFERER) navParams.referrer = REFERER;
-    await send('Page.navigate', navParams);
+    const nav = await send('Page.navigate', navParams);
+    // Chrome reports a page it couldn't open here, not as a CDP error. Going on
+    // would only search its error page and conclude there is no video.
+    // ERR_ABORTED is a navigation that became a download or a 204, and
+    // ERR_BLOCKED_BY_CLIENT is told apart below.
+    if (nav?.errorText && !/ERR_ABORTED|ERR_BLOCKED_BY_CLIENT/.test(nav.errorText)) {
+      navigationError = nav.errorText;
+    }
   } catch (e) {
     console.error('NAVIGATE_ERROR:' + e.message);
   }
+  if (navigationError) throw new Error(`the page could not be opened (${navigationError})`);
 
   // Wait for page load event (or timeout)
   await loadPromise;
@@ -2552,9 +2562,19 @@ async function extract() {
 // --- Cleanup Chrome profile -----------------------------------------------
 
 function cleanupProfile() {
-  try {
-    rmSync(CHROME_PROFILE, { recursive: true, force: true });
-  } catch {}
+  // Killed, the browser's helpers still write here for a moment (ENOTEMPTY), and
+  // rmSync's own maxRetries gives up at once on that error: without this loop the
+  // profile stays behind, cookies included.
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    try {
+      rmSync(CHROME_PROFILE, { recursive: true, force: true });
+      return;
+    } catch {
+      if (Date.now() > deadline) return;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
 }
 
 // --- Run ------------------------------------------------------------------

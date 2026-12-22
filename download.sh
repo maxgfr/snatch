@@ -61,7 +61,10 @@ CDP_STDERR=""
 
 TMPFILES=()
 cleanup() {
-  for f in "${TMPFILES[@]}"; do
+  # `${a[@]+"${a[@]}"}` here and below: macOS ships Bash 3.2, where expanding
+  # an empty array under `set -u` is an "unbound variable" error.
+  local f
+  for f in ${TMPFILES[@]+"${TMPFILES[@]}"}; do
     rm -f "$f"
   done
 }
@@ -130,6 +133,7 @@ EOF
 URL=""
 
 parse_args() {
+  local url_seen=false
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h|--help) usage ;;
@@ -162,7 +166,13 @@ parse_args() {
           YTDLP_EXTRA+=("$1"); shift
         fi
         ;;
-      *) URL="$1"; shift ;;
+      *)
+        if $url_seen; then
+          err "snatch takes one URL at a time (got '$URL' and '$1')"
+          warn "If '$1' is the value of a yt-dlp option, put that option after --"
+          exit 1
+        fi
+        URL="$1"; url_seen=true; shift ;;
     esac
   done
   if [[ -z "$URL" ]]; then
@@ -190,27 +200,34 @@ ensure_dep() {
   local cmd="$1" pkg="${2:-$1}"
   if ! command -v "$cmd" &>/dev/null; then
     warn "$cmd not found, installing via brew..."
+    check_brew
     brew install "$pkg"
   fi
 }
 
 ensure_deps() {
-  check_brew
   ensure_dep ffmpeg
   ensure_dep yt-dlp
   ensure_dep node
 
-  if [ ! -d "$NODE_PROJECT/node_modules/ws" ]; then
-    log "Installing ws dependency..."
+  if [ ! -d "$NODE_PROJECT/node_modules/ws" ] || [ ! -d "$NODE_PROJECT/node_modules/@ghostery/adblocker" ]; then
+    log "Installing npm dependencies..."
     (cd "$NODE_PROJECT" && npm install --silent) 2>&1 | tail -1 >&2
   fi
 }
 
 # --- Common yt-dlp args ---------------------------------------------------
 
+# set_array <name> <values...> — fills the caller's array. A nameref
+# (`local -n`) needs Bash 4.3, which stock macOS doesn't have. The values are
+# never evaluated, only the name.
+set_array() {
+  local _name="$1"; shift
+  if [ $# -eq 0 ]; then eval "$_name=()"; else eval "$_name=(\"\$@\")"; fi
+}
+
 build_ytdlp_args() {
-  local -n _arr=$1
-  _arr=(
+  local _arr=(
     --no-check-certificates
     --no-warnings
     --progress
@@ -241,15 +258,15 @@ build_ytdlp_args() {
   fi
   local auth=()
   build_ytdlp_auth_args auth
-  _arr+=("${auth[@]}")
+  _arr+=(${auth[@]+"${auth[@]}"})
+  set_array "$1" "${_arr[@]}"
 }
 
 # Identity + user options: everything that changes what yt-dlp is allowed to
 # see. Shared by the real download and by the `-g` peeks, so a peek never hits
 # a bot check that the download itself would have passed.
 build_ytdlp_auth_args() {
-  local -n _auth=$1
-  _auth=()
+  local _auth=()
   if [ -n "$COOKIES" ]; then
     _auth+=(--cookies "$COOKIES")
   fi
@@ -258,7 +275,8 @@ build_ytdlp_auth_args() {
   fi
   # Last, so the user's options override snatch's defaults (yt-dlp keeps the
   # last value of a repeated option).
-  _auth+=("${YTDLP_EXTRA[@]}")
+  _auth+=(${YTDLP_EXTRA[@]+"${YTDLP_EXTRA[@]}"})
+  set_array "$1" ${_auth[@]+"${_auth[@]}"}
 }
 
 # --- YouTube sign-in / bot check ------------------------------------------
@@ -327,7 +345,7 @@ ytdlp_wants_login() {
 has_user_credentials() {
   if [ -n "$COOKIES" ] || [ -n "$COOKIE_BROWSER" ]; then return 0; fi
   local a
-  for a in "${YTDLP_EXTRA[@]}"; do
+  for a in ${YTDLP_EXTRA[@]+"${YTDLP_EXTRA[@]}"}; do
     case "$a" in
       --cookies|--cookies=*|--cookies-from-browser|--cookies-from-browser=*) return 0 ;;
     esac
@@ -509,12 +527,12 @@ resolve_playlist_dir() {
   local url="$1" auth=() title="" rc=0
   build_ytdlp_auth_args auth
   title=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist -I 0 \
-    -O "playlist:%(title)s" "${auth[@]}" "$url") || rc=$?
+    -O "playlist:%(title)s" ${auth[@]+"${auth[@]}"} "$url") || rc=$?
   if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && adopt_browser_cookies; then
     build_ytdlp_auth_args auth
     rc=0
     title=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist -I 0 \
-      -O "playlist:%(title)s" "${auth[@]}" "$url") || rc=$?
+      -O "playlist:%(title)s" ${auth[@]+"${auth[@]}"} "$url") || rc=$?
   fi
   if [ "$rc" -eq 2 ]; then return 2; fi
   if [ "$rc" -ne 0 ]; then return 1; fi
@@ -595,7 +613,7 @@ refresh_watch_later_jar() {
   local auth=() rc=0
   build_ytdlp_auth_args auth
   run_ytdlp --cookies "$WL_COOKIE_JAR" --no-check-certificates --no-warnings \
-    --flat-playlist -I 0 -O "playlist:%(title)s" "${auth[@]}" "$URL" \
+    --flat-playlist -I 0 -O "playlist:%(title)s" ${auth[@]+"${auth[@]}"} "$URL" \
     >/dev/null || rc=$?
   return "$rc"
 }
@@ -664,7 +682,7 @@ try_ytdlp() {
   if ! is_youtube_url "$url"; then
     local auth=() peek
     build_ytdlp_auth_args auth
-    peek=$(yt-dlp --no-check-certificates --no-warnings "${auth[@]}" -g "$url" 2>/dev/null | head -5) || peek=""
+    peek=$(yt-dlp --no-check-certificates --no-warnings ${auth[@]+"${auth[@]}"} -g "$url" 2>/dev/null | head -5) || peek=""
     if [ -n "$peek" ] && echo "$peek" | grep -qi 'googlevideo\.com\|youtube\.com'; then
       warn "yt-dlp returned a YouTube URL for a non-YouTube page (likely a trailer) — skipping to CDP extraction"
       return 1
@@ -710,7 +728,7 @@ extract_with_cdp() {
 
   local result
   if [ ${#env_args[@]} -gt 0 ]; then
-    result=$(env "${env_args[@]}" node "$EXTRACT_SCRIPT" "$url" 2>"$stderr_output") || true
+    result=$(env ${env_args[@]+"${env_args[@]}"} node "$EXTRACT_SCRIPT" "$url" 2>"$stderr_output") || true
   else
     result=$(node "$EXTRACT_SCRIPT" "$url" 2>"$stderr_output") || true
   fi
@@ -801,7 +819,7 @@ extract_with_cdp() {
     # Build a fresh env-arg array that also includes SNATCH_REFERER, so embed
     # hosts (cloudnestra, vidsrc, streamtape, …) that enforce referer checks
     # or Cloudflare challenges don't 403 the recursion.
-    local iframe_env=("${env_args[@]}" "SNATCH_REFERER=$current_url")
+    local iframe_env=(${env_args[@]+"${env_args[@]}"} "SNATCH_REFERER=$current_url")
     result=$(env "${iframe_env[@]}" node "$EXTRACT_SCRIPT" "$iframe_url" 2>"$next_stderr") || true
     if $VERBOSE && [ -s "$next_stderr" ]; then
       debug "CDP stderr (iframe depth $((depth+1))):"
@@ -830,6 +848,20 @@ extract_with_cdp() {
   return 0
 }
 
+# no_video_found — why the extraction came back empty. A page that never
+# opened, or a missing browser, is not a page without a video.
+no_video_found() {
+  local reason=""
+  if [ -s "$CDP_STDERR" ]; then
+    reason=$(grep -m1 '^EXTRACT_ERROR:' "$CDP_STDERR" || true)
+    reason="${reason#EXTRACT_ERROR:}"
+  fi
+  case "$reason" in
+    ""|NO_VIDEO_URL_FOUND) err "No video URL found on this page" ;;
+    *) err "Couldn't look for a video in the browser: $reason" ;;
+  esac
+}
+
 # --- Extraction plan helpers ----------------------------------------------
 # The plan is what makes a CDP-extracted URL actually downloadable: the
 # Referer/Origin of the *frame that fetched it* (for a nested embed that is
@@ -852,9 +884,7 @@ plan_get() {
 # Referer) whenever there's no usable plan — the extractor may have died
 # before writing one.
 plan_ytdlp_args() {
-  local -n _pargs=$1
-  local index="$2"
-  _pargs=()
+  local index="$2" _pargs=() a
   if have_plan; then
     while IFS= read -r -d '' a; do
       _pargs+=("$a")
@@ -864,6 +894,7 @@ plan_ytdlp_args() {
     debug "No plan args for candidate $index — falling back to page referer"
     _pargs=(--referer "$URL")
   fi
+  set_array "$1" "${_pargs[@]}"
 }
 
 # Build a `Cookie: a=b; c=d` header for <url> out of the Netscape jar, so the
@@ -904,6 +935,25 @@ cookie_header_for() {
   ' FS='\t' "$COOKIE_JAR"
 }
 
+# The user named the output through yt-dlp's own option (`-- -o ...`).
+forwards_output() {
+  local a
+  for a in ${YTDLP_EXTRA[@]+"${YTDLP_EXTRA[@]}"}; do
+    case "$a" in -o|-o?*|--output|--output=*) return 0 ;; esac
+  done
+  return 1
+}
+
+# is_media_file <file> — false for an empty file and for what a server sends
+# instead of the video: an HTML page, a JSON error, a playlist.
+is_media_file() {
+  [ -s "$1" ] || return 1
+  case "$(file -b --mime-type -- "$1" 2>/dev/null)" in
+    text/*|application/json|application/xml|application/x-empty|inode/x-empty) return 1 ;;
+  esac
+  return 0
+}
+
 download_extracted_url() {
   local video_url="$1"
   local index="${2:-0}"
@@ -920,7 +970,7 @@ download_extracted_url() {
 
   local plan_args=()
   plan_ytdlp_args plan_args "$index"
-  ytdlp_args+=("${plan_args[@]}")
+  ytdlp_args+=(${plan_args[@]+"${plan_args[@]}"})
 
   # Same identity for the curl / ffmpeg fallbacks: a CDN that checks Referer
   # usually checks Origin and User-Agent too, and a mismatch between our three
@@ -934,7 +984,7 @@ download_extracted_url() {
   # When the user didn't pass -o, the generic extractor would use the raw m3u8
   # URL (with query string) as title — that blows past the 255-byte filename
   # limit. Force a sane template derived from the source page.
-  if [ -z "$OUTPUT" ]; then
+  if [ -z "$OUTPUT" ] && ! forwards_output; then
     ytdlp_args+=(-o "%(extractor)s-%(id).100B.%(ext)s")
   fi
 
@@ -948,41 +998,53 @@ download_extracted_url() {
   local cookie_hdr
   cookie_hdr=$(cookie_header_for "$video_url")
 
+  # Both fallbacks write next to the final name and only move there once the
+  # video is complete: an interrupted or refused download must neither look
+  # like a finished one nor overwrite a file that was already there.
+  local fname="${OUTPUT:-video}.mp4" part="${OUTPUT:-video}.part.mp4"
+  case "$fname" in -*) fname="./$fname"; part="./$part" ;; esac
+
   # Fallback: direct download with curl for mp4
   if [[ "$video_url" == *.mp4* ]]; then
-    local fname="${OUTPUT:-video}.mp4"
     log "Falling back to curl..."
-    local curl_args=(-L --progress-bar -o "$fname" -e "$referer")
+    mkdir -p -- "$(dirname "$fname")" || return 1
+    TMPFILES+=("$part")
+    # -f: without it curl saves the body of a 403 or 404 and exits 0.
+    local curl_args=(-fL --progress-bar -o "$part" -e "$referer")
     if [ -n "$user_agent" ]; then curl_args+=(-A "$user_agent"); fi
     if [ -n "$origin" ]; then curl_args+=(-H "Origin: $origin"); fi
     if [ -n "$cookie_hdr" ]; then curl_args+=(-H "Cookie: $cookie_hdr"); fi
-    # `return $?` after the file-type check would return the *if statement's*
-    # status, which is 0 when the check simply doesn't match — so a failed
-    # curl used to be reported as a completed download.
-    if ! curl "${curl_args[@]}" "$video_url"; then
+    if ! curl "${curl_args[@]}" -- "$video_url"; then
       warn "curl failed to download the URL"
-      rm -f "$fname"
+      rm -f "$part"
       return 1
     fi
     # Verify the downloaded file is actually a video, not HTML
-    if file "$fname" 2>/dev/null | grep -qi "html\|text"; then
-      warn "Downloaded file is HTML, not a video — URL may be a player page"
-      rm -f "$fname"
+    if ! is_media_file "$part"; then
+      warn "The server sent something that is not a video — URL may be a player page"
+      rm -f "$part"
       return 1
     fi
-    return 0
+    mv -f "$part" "$fname"
+    return $?
   fi
 
   # Fallback: ffmpeg for m3u8/mpd
   if [[ "$video_url" == *m3u8* ]] || [[ "$video_url" == *mpd* ]]; then
-    local fname="${OUTPUT:-video}.mp4"
     log "Falling back to ffmpeg..."
+    mkdir -p -- "$(dirname "$fname")" || return 1
+    TMPFILES+=("$part")
     local hdrs="Referer: ${referer}"$'\r\n'
     if [ -n "$origin" ]; then hdrs+="Origin: ${origin}"$'\r\n'; fi
     if [ -n "$cookie_hdr" ]; then hdrs+="Cookie: ${cookie_hdr}"$'\r\n'; fi
     local ff_args=(-y -headers "$hdrs")
     if [ -n "$user_agent" ]; then ff_args+=(-user_agent "$user_agent"); fi
-    ffmpeg "${ff_args[@]}" -i "$video_url" -c copy -bsf:a aac_adtstoasc "$fname" 2>&1 | tail -5
+    ffmpeg "${ff_args[@]}" -i "$video_url" -c copy -bsf:a aac_adtstoasc "$part" 2>&1 | tail -5 >&2 || {
+      warn "ffmpeg failed to download the stream"
+      rm -f "$part"
+      return 1
+    }
+    mv -f "$part" "$fname"
     return $?
   fi
 
@@ -993,6 +1055,11 @@ download_extracted_url() {
 
 main() {
   parse_args "$@"
+  # yt-dlp doesn't mind: it creates the missing file and goes on signed out.
+  if [[ -n "$COOKIES" ]] && [[ ! -r "$COOKIES" || -d "$COOKIES" ]]; then
+    err "Cookies file not found: $COOKIES"
+    exit 1
+  fi
   local url="$URL"
 
   ensure_deps
@@ -1050,12 +1117,12 @@ main() {
       if $REMOVE_FROM_WL; then tprint=(--print "playlist:${tmark}%(title)s"); fi
       build_ytdlp_auth_args pauth
       entries=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist \
-        --print url "${tprint[@]}" "${pauth[@]}" "$url" 2>/dev/null) || prc=$?
+        --print url ${tprint[@]+"${tprint[@]}"} ${pauth[@]+"${pauth[@]}"} "$url" 2>/dev/null) || prc=$?
       if [ "$prc" -ne 0 ] && [ "$prc" -ne 2 ] && adopt_browser_cookies; then
         build_ytdlp_auth_args pauth
         prc=0
         entries=$(run_ytdlp --no-check-certificates --no-warnings --flat-playlist \
-          --print url "${tprint[@]}" "${pauth[@]}" "$url" 2>/dev/null) || prc=$?
+          --print url ${tprint[@]+"${tprint[@]}"} ${pauth[@]+"${pauth[@]}"} "$url" 2>/dev/null) || prc=$?
       fi
       local ptitle=""
       if $REMOVE_FROM_WL; then
@@ -1089,11 +1156,11 @@ main() {
 
     local ytdlp_urls="" auth=() rc=0
     build_ytdlp_auth_args auth
-    ytdlp_urls=$(run_ytdlp --no-check-certificates --no-warnings "${auth[@]}" -g "$url" 2>/dev/null) || rc=$?
+    ytdlp_urls=$(run_ytdlp --no-check-certificates --no-warnings ${auth[@]+"${auth[@]}"} -g "$url" 2>/dev/null) || rc=$?
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && adopt_browser_cookies; then
       build_ytdlp_auth_args auth
       rc=0
-      ytdlp_urls=$(run_ytdlp --no-check-certificates --no-warnings "${auth[@]}" -g "$url" 2>/dev/null) || rc=$?
+      ytdlp_urls=$(run_ytdlp --no-check-certificates --no-warnings ${auth[@]+"${auth[@]}"} -g "$url" 2>/dev/null) || rc=$?
     fi
     if [ "$rc" -eq 2 ]; then
       tail -3 "$YTDLP_ERR" >&2
@@ -1148,7 +1215,7 @@ main() {
       fi
     fi
     if [ -z "$ytdlp_urls" ] && [ -z "$extracted" ]; then
-      err "No video URL found on this page"
+      no_video_found
       exit 1
     fi
     exit 0
@@ -1194,7 +1261,7 @@ main() {
   extracted=$(extract_with_cdp "$url") || true
 
   if [ -z "$extracted" ]; then
-    err "No video URL found on this page"
+    no_video_found
     exit 1
   fi
 

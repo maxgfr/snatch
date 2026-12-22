@@ -14,3 +14,18 @@ jobs:
           node-version: lts/*
       - run: npm install
       - run: chmod +x test.sh && ./test.sh
+
+  # Stock macOS ships Bash 3.2; a Homebrew bash on the runner would hide it.
+  macos-bash3:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - run: npm install
+      - name: Test with /bin/bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bash3-bin"
+          ln -s /bin/bash "$RUNNER_TEMP/bash3-bin/bash"
+          PATH="$RUNNER_TEMP/bash3-bin:$PATH" ./test.sh

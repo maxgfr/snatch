@@ -1081,10 +1081,12 @@ e2e_run() {
   set -e
 }
 
-# e2e_download <url> — only the download step, as after a successful extraction.
+# e2e_download <url> [yt-dlp options...] — only the download step, as after a
+# successful extraction.
 e2e_download() {
   set +e
   ( SNATCH_SOURCE_ONLY=1 . "$E2E_ROOT/download.sh"; set +e
+    YTDLP_EXTRA=("${@:2}")
     cd "$E2E/out" && PATH="$E2E/bin:$PATH" E2E_YTDLP_LOG="$E2E/ytdlp" \
       URL="$1" OUTPUT="${E2E_OUTPUT-clip}" download_extracted_url "$1" 0 ) > "$E2E/log" 2>&1
   E2E_RC=$?
@@ -1129,6 +1131,23 @@ e2e_check "curl fallback creates the -o folder, as yt-dlp does" \
   "[ \"\$E2E_RC\" -eq 0 ] && [ -s \"\$E2E/out/new folder/it's 100% été.mp4\" ]"
 unset E2E_OUTPUT
 rm -rf "$E2E/out/"*
+
+# The name can also come from yt-dlp's own options, after --.
+e2e_forwarded() {
+  local want="$1"; shift
+  e2e_download "$E2E_BASE/good.mp4" "$@"
+  e2e_check "curl fallback honours -- $*" \
+    "[ \"\$E2E_RC\" -eq 0 ] && [ \"\$(cd \"\$E2E/out\" && find . -type f)\" = './$want' ]"
+  rm -rf "$E2E/out/"*
+}
+e2e_forwarded "my name.mp4" -o "my name.mp4"
+e2e_forwarded "sub/mine.mp4" "--output=sub/mine.%(ext)s"
+e2e_forwarded "dir/last.mp4" -ofirst.mp4 -P dir -o last.mp4
+e2e_forwarded "100%.mp4" -o "100%%.mp4"
+e2e_forwarded "clip.mp4" -o "thumbnail:thumb.%(ext)s"
+e2e_download "$E2E_BASE/good.mp4" -o "%(title)s.%(ext)s"
+e2e_check "a template only yt-dlp can fill is refused, not saved under another name" \
+  '[ "$E2E_RC" -ne 0 ] && [ -z "$(ls "$E2E/out")" ] && grep -q "Only yt-dlp can write to" "$E2E/log"'
 
 # yt-dlp would create a missing cookies file and carry on signed out.
 : > "$E2E/ytdlp"

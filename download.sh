@@ -944,6 +944,44 @@ forwards_output() {
   return 1
 }
 
+# fallback_name — set FALLBACK_NAME, the file the curl / ffmpeg fallbacks write:
+# what yt-dlp would have used, from -o or from a forwarded `-- -o` and `-- -P`.
+# Fails when only yt-dlp could work it out.
+fallback_name() {
+  FALLBACK_NAME="${OUTPUT:-video}.mp4"
+  local a prev="" value name="" dir=""
+  for a in ${YTDLP_EXTRA[@]+"${YTDLP_EXTRA[@]}"}; do
+    value=""
+    case "$prev" in
+      -o|--output|-P|--paths) value="$a"; a="$prev" ;;
+      *)
+        case "$a" in
+          --output=*|--paths=*) value="${a#*=}" ;;
+          -o?*|-P?*) value="${a:2}" ;;
+        esac ;;
+    esac
+    if [ -z "$value" ]; then prev="$a"; continue; fi
+    prev=""
+    # "thumbnail:..." and the like name something else than the video.
+    case "$a" in
+      -o*|--output*)
+        if ! [[ "$value" =~ ^[a-z_]+: ]] || [[ "$value" == default:* ]]; then name="${value#default:}"; fi ;;
+      -P*|--paths*)
+        if ! [[ "$value" =~ ^[a-z_]+: ]] || [[ "$value" == home:* ]]; then dir="${value#home:}"; fi ;;
+    esac
+  done
+  if [ -n "$name" ]; then
+    FALLBACK_NAME="${name//'%(ext)s'/mp4}"
+    if [ "$name" = "-" ] || [[ "$FALLBACK_NAME" == *'%('* ]]; then
+      err "Only yt-dlp can write to '-o $name', and it failed: retry with a plain name, e.g. -o my-video"
+      return 1
+    fi
+    FALLBACK_NAME="${FALLBACK_NAME//%%/%}"
+  fi
+  if [ -n "$dir" ] && [[ "$FALLBACK_NAME" != /* ]]; then FALLBACK_NAME="${dir%/}/$FALLBACK_NAME"; fi
+  case "$FALLBACK_NAME" in -*) FALLBACK_NAME="./$FALLBACK_NAME" ;; esac
+}
+
 # is_media_file <file> — false for an empty file and for what a server sends
 # instead of the video: an HTML page, a JSON error, a playlist.
 is_media_file() {
@@ -1001,8 +1039,8 @@ download_extracted_url() {
   # Both fallbacks write next to the final name and only move there once the
   # video is complete: an interrupted or refused download must neither look
   # like a finished one nor overwrite a file that was already there.
-  local fname="${OUTPUT:-video}.mp4" part="${OUTPUT:-video}.part.mp4"
-  case "$fname" in -*) fname="./$fname"; part="./$part" ;; esac
+  fallback_name || return 1
+  local fname="$FALLBACK_NAME" part="${FALLBACK_NAME%.mp4}.part.mp4"
 
   # Fallback: direct download with curl for mp4
   if [[ "$video_url" == *.mp4* ]]; then

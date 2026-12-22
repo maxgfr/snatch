@@ -49,6 +49,10 @@ Options snatch doesn't know are forwarded to yt-dlp, so
 as the option's value unless it looks like an option or a URL. When that guess
 is wrong, put yt-dlp's options after `--`.
 
+When yt-dlp itself fails on a video, snatch retries with curl or ffmpeg. They
+follow `-o` and `-P` given after `--`, and refuse a name only yt-dlp can fill in,
+such as `%(title)s`.
+
 ### Examples
 
 ```bash

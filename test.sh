@@ -1157,6 +1157,7 @@ const server = require('node:http').createServer((req, res) =>
 const wss = new WebSocketServer({ server });
 server.listen(0, '127.0.0.1', () =>
   console.error('DevTools listening on ws://127.0.0.1:' + server.address().port + '/devtools'));
+require('node:fs').writeFileSync('$E2E/chrome-args', process.argv.slice(2).join('\\n'));
 // Chrome's helpers go on writing to the profile for a moment after the kill.
 const lateWrites = () => {
   const { existsSync, mkdirSync } = require('node:fs');
@@ -1363,6 +1364,8 @@ unset FAKE_NAV_ERROR
 e2e_run "$E2E_BASE/watch"
 e2e_check "a page without a video still says so" \
   '[ "$E2E_RC" -eq 1 ] && grep -q "No video URL found" "$E2E/log"'
+e2e_check "the browser never waits for the system keychain" \
+  'grep -qx -- "--use-mock-keychain" "$E2E/chrome-args" && grep -qx -- "--password-store=basic" "$E2E/chrome-args"'
 E2E_CHROME="$E2E/no-such-browser"
 e2e_run "$E2E_BASE/watch"
 e2e_check "SNATCH_CHROME pointing nowhere is reported" \

@@ -833,6 +833,10 @@ function launchChrome() {
     `--user-data-dir=${CHROME_PROFILE}`,
     '--remote-debugging-port=0',
     '--mute-audio',
+    // A throwaway profile has nothing to protect: without these, a keychain
+    // that is locked, or that asks the user, stops the browser until it answers.
+    '--use-mock-keychain',
+    '--password-store=basic',
     // Let the auto-play daemon actually start playback — without this,
     // Chrome's autoplay policy rejects video.play() when no user gesture
     // has occurred, so players like cloudnestra never fetch their m3u8.

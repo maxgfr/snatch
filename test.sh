@@ -1454,6 +1454,15 @@ FAKE_EVENTS=$(video_request "" '{"referer":"https://embed.test/?k=t0ken"}')
 e2e_run -d "$E2E_BASE/watch?key=t0ken"
 e2e_check "a failed run shows no key of a URL, even with -d" \
   '[ "$E2E_RC" -eq 1 ] && grep -q "Found video: https://cdn.test/v.mp4?token=" "$E2E/log" && grep -q "Extracted URLs" "$E2E/log" && ! grep -q t0ken "$E2E/log"'
+# The plan is half of the answer: a full disk is not a success.
+FAKE_EVENTS=$(video_request "")
+set +e
+NODE_OPTIONS="--require=$E2E/offline.cjs" EXTRACT_TIMEOUT=300 SNATCH_CHROME="$E2E/chrome" TMPDIR="$E2E/tmp" \
+  SNATCH_JSON_OUT="$E2E/no such folder/plan" node ./extract_video_url.mjs "$E2E_BASE/watch" > "$E2E/log" 2>&1
+E2E_RC=$?
+set -e
+e2e_check "a plan that can't be written prints the URLs and fails" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "^https://cdn.test/v.mp4" "$E2E/log" && grep -q "EXTRACT_ERROR:could not write the extraction plan" "$E2E/log"'
 unset FAKE_EVENTS
 for mode in "" -d -n; do
   E2E_YTDLP_RC=2 E2E_YTDLP_SAYS="yt-dlp: error: no such option: --typo" \

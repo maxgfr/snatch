@@ -2784,7 +2784,9 @@ async function extract() {
       writeFileSync(JSON_OUT, JSON.stringify(plan, null, 2) + '\n', 'utf8');
       debug('Wrote extraction plan:', JSON_OUT);
     } catch (e) {
-      debug('Plan write failed:', e.message);
+      // The URLs below are still good, but nothing says how to fetch them.
+      console.error('EXTRACT_ERROR:could not write the extraction plan: ' + e.message);
+      process.exitCode = 1;
     }
   }
 

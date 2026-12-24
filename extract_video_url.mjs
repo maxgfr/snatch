@@ -183,10 +183,11 @@ function checkMedia(path) {
 }
 
 // Top-level boxes, each one whole: moov (with a track) says what the samples
-// are, mdat holds them.
+// are, mdat holds them. In a fragmented file each moof announces an mdat.
 function checkMp4(read, size) {
   let moov = false;
   let mdat = false;
+  let announced = false;
   let lastChunk = 0;
   let pos = 0;
   while (pos < size) {
@@ -209,10 +210,14 @@ function checkMp4(read, size) {
       moov = box.includes('trak');
       lastChunk = Math.max(lastChunk, lastChunkOffset(box));
     }
-    if (type === 'mdat' && length > header) mdat = true;
+    if (type === 'moof') announced = true;
+    if (type === 'mdat') {
+      announced = false;
+      if (length > header) mdat = true;
+    }
     pos += length;
   }
-  return moov && mdat && lastChunk < size ? MEDIA_OK : MEDIA_BAD;
+  return moov && mdat && !announced && lastChunk < size ? MEDIA_OK : MEDIA_BAD;
 }
 
 // The highest offset the stco / co64 tables point at: past the end of the file,

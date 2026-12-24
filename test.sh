@@ -288,6 +288,8 @@ media_file header.mp4 'clip.subarray(0, 32)'
 media_file zeros.mp4 'Buffer.concat([clip.subarray(0, 32), Buffer.alloc(4096)])'
 media_file cut.mp4 'clip.subarray(0, clip.length - 200)'
 media_file padded.mp4 'Buffer.concat([clip, Buffer.alloc(64)])'
+media_file fragments.mp4 'Buffer.concat([clip, Buffer.from("\0\0\0\x08moof\0\0\0\x0cmdatdata", "latin1")])'
+media_file cut-fragment.mp4 'Buffer.concat([clip, Buffer.from("\0\0\0\x08moof", "latin1")])'
 media_file page.mp4 '"\n<!DOCTYPE html><title>player</title>"'
 media_file json.mp4 'JSON.stringify({ error: "expired" })'
 media_file image.mp4 'Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64")'
@@ -297,9 +299,10 @@ media_file whole.ts 'Buffer.concat(Array(4).fill(Buffer.concat([Buffer.from([0x4
 media_check() { node ./extract_video_url.mjs --check-media "$1"; }
 assert_exit "a real clip is a complete video" 0 media_check "$CLIP"
 assert_exit "padding after the last box is fine" 0 media_check "$MEDIA/padded.mp4"
+assert_exit "a fragmented video is recognised" 0 media_check "$MEDIA/fragments.mp4"
 assert_exit "a complete WebM is recognised" 0 media_check "$MEDIA/whole.webm"
 assert_exit "a complete MPEG-TS is recognised" 0 media_check "$MEDIA/whole.ts"
-for bad in header.mp4 zeros.mp4 cut.mp4 page.mp4 json.mp4 cut.webm; do
+for bad in header.mp4 zeros.mp4 cut.mp4 cut-fragment.mp4 page.mp4 json.mp4 cut.webm; do
   assert_exit "$bad is not a complete video" 1 media_check "$MEDIA/$bad"
 done
 assert_exit "an image is not vouched for" 3 media_check "$MEDIA/image.mp4"

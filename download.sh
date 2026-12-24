@@ -392,12 +392,14 @@ is_personal_youtube_list() {
 
 # Your Watch Later list as a whole: list=WL (exact id), /feed/watch_later or
 # :ytwatchlater. `watch?v=x&list=WL` is one video, not the list. This is what
-# allows a removal, so anything ambiguous is a no: a second list= parameter, or
-# list=WL on a page that shows something else (/feed/history?list=WL).
+# allows a removal, so anything ambiguous is a no: a second list= parameter, a
+# parameter whose name is encoded (%6cist= is list= too), or list=WL on a page
+# that shows something else (/feed/history?list=WL).
 is_watch_later_url() {
   local u="${1%%#*}" lists
   grep -qiE '^:ytwatchlater$' <<< "$u" && return 0
   is_youtube_playlist_url "$u" || return 1
+  if grep -qE '[?&][^=&]*%' <<< "$u"; then return 1; fi
   lists=$(grep -oE '[?&]list=[^&]*' <<< "$u" || true)
   case "$lists" in
     "") grep -qiE '^([a-z]+://)?[^/?]*/feed/watch_later/?(\?|$)' <<< "$u" ;;

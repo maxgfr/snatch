@@ -759,6 +759,8 @@ trap "rm -f $FUNC_RESULTS" EXIT
   run_test "is_watch_later_url never reads the fragment" "$([ "$(wl "https://www.youtube.com/playlist?list=LL#?list=WL")" = false ] && [ "$(wl "https://www.youtube.com/playlist?list=LL#&list=WL")" = false ] && [ "$(wl "https://www.youtube.com/feed/history#/feed/watch_later")" = false ] && echo true || echo false)"
   run_test "is_watch_later_url still accepts WL with a fragment" "$(wl "https://www.youtube.com/playlist?list=WL#top")"
   run_test "is_watch_later_url rejects a second list=" "$([ "$(wl "https://www.youtube.com/playlist?list=LL&list=WL")" = false ] && [ "$(wl "https://www.youtube.com/playlist?list=WL&list=LL")" = false ] && echo true || echo false)"
+  run_test "is_watch_later_url rejects an encoded second list=" "$([ "$(wl "https://www.youtube.com/playlist?%6cist=LL&list=WL")" = false ] && [ "$(wl "https://www.youtube.com/playlist?list=WL&lis%74=LL")" = false ] && echo true || echo false)"
+  run_test "is_watch_later_url accepts an encoded value" "$(wl "https://www.youtube.com/playlist?list=WL&si=a%3Db")"
   run_test "is_watch_later_url rejects list=WL on another page" "$([ "$(wl "https://www.youtube.com/feed/history?list=WL")" = false ] && [ "$(wl "https://www.youtube.com/@someone?list=WL")" = false ] && [ "$(wl "https://www.youtube.com/feed/watch_later?list=LL")" = false ] && echo true || echo false)"
   run_test "is_personal_youtube_list never reads the fragment" "$(is_personal_youtube_list "https://www.youtube.com/playlist?list=PLx#?list=WL" && echo false || echo true)"
   run_test "is_youtube_playlist_url never reads the fragment" "$(is_youtube_playlist_url "https://www.youtube.com/watch?v=x#/playlist" || is_youtube_playlist_url "https://www.youtube.com/about#?list=PLx" && echo false || echo true)"

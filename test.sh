@@ -1444,6 +1444,25 @@ e2e_run --remove-from-wl 'https://www.youtube.com/playlist?list=LL#?list=WL'
 e2e_check "--remove-from-wl is not authorised by a fragment" \
   '[ "$E2E_RC" -eq 1 ] && grep -q "only works on your Watch Later" "$E2E/log" && [ ! -s "$E2E/ytdlp" ]'
 
+# A page with several trailers: yt-dlp prints each one as it finds it, and dies
+# of a closed pipe once the peek has read enough.
+mkdir "$E2E/trailers"
+cat > "$E2E/trailers/yt-dlp" <<'E2EEOF'
+#!/bin/bash
+for a in "$@"; do printf '%s\n' "$a"; done >> "$E2E_YTDLP_LOG"
+case " $* " in *" -g "*) ;; *) exit 0 ;; esac
+for i in 1 2 3 4 5; do echo "https://rr$i.googlevideo.com/videoplayback"; done
+sleep 0.5
+echo "https://rr6.googlevideo.com/videoplayback" || exit 1
+E2EEOF
+chmod +x "$E2E/trailers/yt-dlp"
+: > "$E2E/ytdlp"
+E2E_PATH="$E2E/trailers:$E2E/bin:$PATH"
+e2e_run "$E2E_BASE/watch"
+e2e_check "a page with many YouTube trailers is not downloaded as one" \
+  '[ "$E2E_RC" -eq 1 ] && grep -q "likely a trailer" "$E2E/log" && ! grep -q "Download complete" "$E2E/log"'
+unset E2E_PATH
+
 # Homebrew is only needed to install something.
 E2E_PATH="$E2E/bin:$E2E/nobrew"
 e2e_run "$E2E_BASE/watch"

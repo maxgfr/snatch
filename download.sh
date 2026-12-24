@@ -818,7 +818,9 @@ try_ytdlp() {
   if ! is_youtube_url "$url"; then
     local auth=() peek
     build_ytdlp_auth_args auth
-    peek=$(yt-dlp --no-check-certificates --no-warnings ${auth[@]+"${auth[@]}"} -g "$url" 2>/dev/null | head -5) || peek=""
+    # `|| true`: head closes the pipe after 5 lines and yt-dlp then fails, but
+    # what it printed is what we came for.
+    peek=$(yt-dlp --no-check-certificates --no-warnings ${auth[@]+"${auth[@]}"} -g "$url" 2>/dev/null | head -5) || true
     if [ -n "$peek" ] && echo "$peek" | grep -qi 'googlevideo\.com\|youtube\.com'; then
       warn "yt-dlp returned a YouTube URL for a non-YouTube page (likely a trailer) — skipping to CDP extraction"
       return 1

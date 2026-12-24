@@ -901,6 +901,21 @@ FAKEEOF
   FAKE_IDS="aaaaaaaaaaa" FAKE_RC=1 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
   run_test "remove_archived_from_watch_later fails when a removal failed" "$([ "$rmrc" -eq 1 ] && echo true || echo false)"
   run_test "remove_archived_from_watch_later says the downloads are kept" "$(grep -q "removed 1" "$WLDIR/out" && grep -q "kept in $WLDIR/" "$WLDIR/out" && echo true || echo false)"
+  # yt-dlp records the videos in the archive given after --.
+  printf 'youtube ccccccccccc\n' > "$WLDIR/custom.archive"
+  for form in "--download-archive $WLDIR/custom.archive" "--download-archive=$WLDIR/custom.archive"; do
+    # shellcheck disable=SC2206  # split on purpose
+    YTDLP_EXTRA=($form)
+    : > "$FAKE_LOG"
+    FAKE_IDS="ccccccccccc" FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 || true
+    run_test "the removal reads the archive forwarded to yt-dlp (${form%"$WLDIR"*})" \
+      "$([ "$(head -1 "$FAKE_LOG")" = "--remove-from-wl|$WLDIR/jar.txt|$WLDIR/custom.archive" ] && echo true || echo false)"
+  done
+  YTDLP_EXTRA=(--no-download-archive)
+  : > "$FAKE_LOG"
+  FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 || true
+  run_test "the removal does nothing when yt-dlp keeps no archive" "$([ ! -s "$FAKE_LOG" ] && echo true || echo false)"
+  YTDLP_EXTRA=()
   : > "$WLDIR/.snatch-archive"; : > "$FAKE_LOG"
   FAKE_RC=1 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 && rmrc=0 || rmrc=$?
   run_test "remove_archived_from_watch_later skips the API with an empty archive" "$([ "$rmrc" -eq 0 ] && [ ! -s "$FAKE_LOG" ] && echo true || echo false)"

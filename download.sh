@@ -731,6 +731,23 @@ playlist_failure_summary() {
   log "Videos saved to $PLAYLIST_DIR/"
 }
 
+# download_archive <folder> — the archive yt-dlp records a playlist's videos in:
+# the folder's own, unless the user forwarded another one, or none.
+download_archive() {
+  local archive="$1/.snatch-archive" a prev=""
+  for a in ${YTDLP_EXTRA[@]+"${YTDLP_EXTRA[@]}"}; do
+    if [ "$prev" = --download-archive ]; then archive="$a"; prev=""; continue; fi
+    case "$a" in
+      --download-archive=*) archive="${a#*=}" ;;
+      --no-download-archive) archive="" ;;
+    esac
+    prev="$a"
+  done
+  # shellcheck disable=SC2088  # a literal ~, as yt-dlp expands it itself
+  case "$archive" in "~/"*) archive="$HOME/${archive#??}" ;; esac
+  printf '%s' "$archive"
+}
+
 # archive_video_count <archive> — YouTube videos a download archive records
 # (`youtube <id>` lines, the ones --remove-from-wl acts on). 0 without one.
 archive_video_count() {
@@ -761,10 +778,11 @@ refresh_watch_later_jar() {
 }
 
 # remove_archived_from_watch_later — --remove-from-wl, after the playlist
-# download: remove every video recorded in PLAYLIST_DIR's archive from Watch
+# download: remove every video recorded in the download's archive from Watch
 # Later. Fails when any removal failed; the downloads stay either way.
 remove_archived_from_watch_later() {
-  local archive="$PLAYLIST_DIR/.snatch-archive" n
+  local archive n
+  archive=$(download_archive "$PLAYLIST_DIR")
   n=$(archive_video_count "$archive")
   if [ "$n" -eq 0 ]; then
     log "Watch Later left as is: no downloaded video to remove"
@@ -1389,8 +1407,8 @@ main() {
       # Never calls the API in dry-run: only says what a real run would do.
       if $REMOVE_FROM_WL; then
         local wl_archive
-        wl_archive="$(playlist_dir_name "$ptitle")/.snatch-archive"
-        log "Would remove $(archive_video_count "$wl_archive") archived video(s) from Watch Later ($wl_archive) after the download"
+        wl_archive=$(download_archive "$(playlist_dir_name "$ptitle")")
+        log "Would remove $(archive_video_count "$wl_archive") archived video(s) from Watch Later (${wl_archive:-no archive}) after the download"
       fi
       exit 0
     fi

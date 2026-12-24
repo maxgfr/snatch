@@ -171,7 +171,8 @@ snatch --remove-from-wl 'https://www.youtube.com/playlist?list=WL'
 ```
 
 Opt-in. Once the download is over, snatch removes from your Watch Later list
-every video recorded in the folder's download archive (`.snatch-archive`):
+every video recorded in the folder's download archive (`.snatch-archive`, or
+the file you passed yourself with `-- --download-archive`):
 what downloaded, in this run or an earlier one. Nothing else is touched: a
 video that failed stays in the list, and so do the ones the archive doesn't
 know. If some videos failed, the ones that did download are still removed.

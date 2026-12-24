@@ -1431,6 +1431,24 @@ e2e_run -n "$E2E_BASE/watch"
 e2e_check "an unseen Referer respects the page's no-referrer policy" \
   '[ "$E2E_RC" -eq 0 ] && ! grep -qE -- "--referer|Origin:" "$E2E/log"'
 
+# Two frames ask for the same video, and the CDN only serves one of them.
+# asked <id> <referer> / answered <id> <status>
+asked() {
+  printf '{"method":"Network.requestWillBeSent","params":{"requestId":"%s","documentURL":"%s","request":{"url":"https://cdn.test/v.mp4","headers":{}}}},' "$1" "$2"
+  printf '{"method":"Network.requestWillBeSentExtraInfo","params":{"requestId":"%s","headers":{"Referer":"%s"}}}' "$1" "$2"
+}
+answered() {
+  printf '{"method":"Network.responseReceived","params":{"type":"Media","requestId":"%s","response":{"url":"https://cdn.test/v.mp4","status":%s,"headers":{"content-type":"video/mp4"}}}}' "$1" "$2"
+}
+good=$(asked 1 https://good.test/) bad=$(asked 2 https://bad.test/)
+for order in "$good,$(answered 1 200),$bad,$(answered 2 403)" "$good,$bad,$(answered 1 200),$(answered 2 403)" \
+             "$good,$bad,$(answered 2 403),$(answered 1 200)" "$bad,$(answered 2 403),$good,$(answered 1 200)"; do
+  FAKE_EVENTS="[$order]"
+  e2e_run -n "$E2E_BASE/watch"
+  e2e_check "the Referer handed over is the one that was served, not refused" \
+    '[ "$E2E_RC" -eq 0 ] && grep -q -- "--referer. .https://good.test/. " "$E2E/log" && grep -q "\"http_status\": 200" "$E2E/log"'
+done
+
 # Nothing said on screen holds a key, even in verbose mode.
 FAKE_EVENTS=$(video_request "" '{"referer":"https://embed.test/?k=t0ken"}')
 e2e_run -d "$E2E_BASE/watch?key=t0ken"

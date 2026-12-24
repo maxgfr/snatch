@@ -1217,6 +1217,9 @@ async function extract() {
   // requestWillBeSentExtraInfo can arrive before or after requestWillBeSent,
   // so headers that land early wait here for their context.
   const extraInfoPending = new Map();
+  // What Chrome sent for each single request: several frames can ask for the
+  // same URL, and the headers to replay are those of the request that worked.
+  const sentHeaders = new Map(); // idKey → { c, headers }
   const idKey = (sid, requestId) => `${sid ?? 'top'}:${requestId}`;
   // In-flight Network.getResponseBody reads, so scoring can wait for them.
   const pendingBodies = new Set();
@@ -1321,7 +1324,9 @@ async function extract() {
   // Headers from requestWillBeSentExtraInfo are what Chrome actually put on
   // the wire, after referrer-policy trimming — they beat anything we inferred
   // from documentURL, which is only "the document this load belongs to".
-  const applyExtraInfoHeaders = (c, headers) => {
+  const applyExtraInfoHeaders = (c, headers, key) => {
+    sentHeaders.set(key, { c, headers });
+    if (c.servedBy && c.servedBy !== key) return;
     const ref = header(headers, 'referer');
     const org = header(headers, 'origin');
     // Authoritative, including by its silence: if Chrome sent no Referer
@@ -1362,7 +1367,7 @@ async function extract() {
     reqById.set(key, c);
     const pending = extraInfoPending.get(key);
     if (pending) {
-      applyExtraInfoHeaders(c, pending);
+      applyExtraInfoHeaders(c, pending, key);
       extraInfoPending.delete(key);
     }
   };
@@ -1685,7 +1690,8 @@ async function extract() {
     // Record the real HTTP outcome even for URLs we go on to reject. A 403
     // seen here is precisely what must never be handed to yt-dlp, and it is
     // ground truth — no re-fetch can beat it.
-    const byId = reqById.get(idKey(sid, params.requestId));
+    const key = idKey(sid, params.requestId);
+    const byId = reqById.get(key);
     if (byId) {
       const st = params.response?.status ?? null;
       // The same URL can be fetched by several frames. If ANY fetch
@@ -1694,6 +1700,11 @@ async function extract() {
       if (byId.status == null || (byId.status >= 400 && st != null && st < 400)) {
         byId.status = st;
         byId.contentType = ct;
+        if (st != null && st < 400) {
+          byId.servedBy = key;
+          const sent = sentHeaders.get(key);
+          if (sent?.c === byId) applyExtraInfoHeaders(byId, sent.headers, key);
+        }
       }
       if (byId.sessionId === undefined) byId.sessionId = sid;
     }
@@ -1743,7 +1754,7 @@ async function extract() {
   browser.on('Network.requestWillBeSentExtraInfo', (params, sid) => {
     const key = idKey(sid, params.requestId);
     const c = reqById.get(key);
-    if (c) applyExtraInfoHeaders(c, params.headers);
+    if (c) applyExtraInfoHeaders(c, params.headers, key);
     else extraInfoPending.set(key, params.headers);
   });
 

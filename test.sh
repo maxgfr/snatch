@@ -927,6 +927,9 @@ FAKEEOF
     "$([ "$(safe_args -o my.mp4 --add-headers 'X-Key: s3cret' --password=s3cret -ps3cret --extractor-args youtube:po_token=s3cret --embed-subs -f best 'https://a.test/?k=s3cret')" \
        = "-o my.mp4 --add-headers *** --password=*** -p*** --extractor-args *** --embed-subs -f best https://a.test/?k=***" ] && echo true || echo false)"
 
+  run_test "safe_args hides a password that looks like an option" \
+    "$([ "$(safe_args --video-password -Pas3cret -p --s3cret -u -o -f best)" = "--video-password *** -p *** -u *** -f best" ] && echo true || echo false)"
+
   # --- plan helpers -------------------------------------------------------
   # These decide what identity the downloader presents to the CDN, so their
   # failure modes matter more than their happy path.

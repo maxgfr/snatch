@@ -116,12 +116,24 @@ shows_value() {
   esac
 }
 
+# Options whose value is a secret, and may start with a dash like an option.
+takes_secret() {
+  case "$1" in
+    -p|--password|--video-password|--ap-password|--client-certificate-password) ;;
+    -u|--username|--ap-username|-2|--twofactor) ;;
+    --add-headers|--add-header|--extractor-args|--proxy|--geo-verification-proxy) ;;
+    *) return 1 ;;
+  esac
+}
+
 # safe_args <args...> — yt-dlp arguments as one line for a message. Any option
 # can carry a secret (--add-headers, --password, --extractor-args…), so a value
 # is only shown for the options known not to.
 safe_args() {
-  local a shown="" show=true
+  local a shown="" show=true secret=false
   for a in "$@"; do
+    if $secret; then shown+=" ***"; secret=false; show=true; continue; fi
+    if takes_secret "$a"; then shown+=" $a"; secret=true; continue; fi
     case "$a" in
       --*=*) if shows_value "${a%%=*}"; then shown+=" $a"; else shown+=" ${a%%=*}=***"; fi; show=true ;;
       --*|-?) shown+=" $a"; if shows_value "$a"; then show=true; else show=false; fi ;;

@@ -1142,6 +1142,18 @@ fallback_name() {
   case "$FALLBACK_NAME" in -*) FALLBACK_NAME="./$FALLBACK_NAME" ;; esac
 }
 
+# The user told yt-dlp not to replace a file (`-- --no-overwrites`).
+keeps_existing() {
+  local a keep=1
+  for a in ${YTDLP_EXTRA[@]+"${YTDLP_EXTRA[@]}"}; do
+    case "$a" in
+      -w|--no-overwrites|--no-force-overwrites) keep=0 ;;
+      --force-overwrites|--yes-overwrites) keep=1 ;;
+    esac
+  done
+  return "$keep"
+}
+
 # is_complete_media <file> — true for a video (or audio) file that is all there
 # and that can be read; false for what a server sends instead of it (an HTML
 # page, a JSON error, an image) and for a truncated file. The structure comes
@@ -1218,6 +1230,10 @@ download_extracted_url() {
   dir=$(dirname "$fname")
   if [ -d "$fname" ]; then
     err "Can't save the video: $fname is a folder"
+    return 1
+  fi
+  if [ -e "$fname" ] && keeps_existing; then
+    err "Not replacing $fname, as asked (--no-overwrites)"
     return 1
   fi
   mkdir -p -- "$dir" || return 1

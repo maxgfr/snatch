@@ -1304,6 +1304,17 @@ e2e_check "curl fallback creates the -o folder, as yt-dlp does" \
 unset E2E_OUTPUT
 rm -rf "$E2E/out/"*
 
+# yt-dlp's own protection holds for the fallbacks too; its last word wins.
+for option in -w --no-overwrites --no-force-overwrites; do
+  precious
+  e2e_download "$E2E_BASE/good.mp4" "$option"
+  e2e_check "the curl fallback replaces nothing with -- $option" '[ "$E2E_RC" -ne 0 ] && '"$kept"
+done
+precious
+e2e_download "$E2E_BASE/good.mp4" --no-overwrites --force-overwrites
+e2e_check "the curl fallback replaces the file with a later --force-overwrites" '[ "$E2E_RC" -eq 0 ] && '"$replaced"
+rm -rf "$E2E/out/"*
+
 # The name can also come from yt-dlp's own options, after --.
 e2e_forwarded() {
   local want="$1"; shift

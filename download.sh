@@ -758,6 +758,28 @@ archive_video_count() {
   printf '%s' "${n:-0}"
 }
 
+at_terminal() { [ -t 0 ] && [ -t 2 ]; }
+
+# confirm_forwarded_archive — the folder's own archive only holds this list's
+# videos, but one forwarded after -- may hold every video ever downloaded, and
+# all of them leave Watch Later. Asked before the download, in a terminal only:
+# a script goes on.
+confirm_forwarded_archive() {
+  local archive n reply=""
+  archive=$(download_archive "")
+  [ "$archive" != "/.snatch-archive" ] || return 0
+  n=$(archive_video_count "$archive")
+  [ "$n" -gt 0 ] || return 0
+  warn "$archive already records $n video(s): --remove-from-wl removes from Watch Later those that are in it too, wherever they were downloaded from"
+  at_terminal || return 0
+  read -rp "Go on? [y/N] " reply || true
+  case "$reply" in
+    y|Y|yes|Yes) return 0 ;;
+  esac
+  err "Stopped: nothing was downloaded or removed"
+  return 1
+}
+
 # refresh_watch_later_jar — export the current session into WL_COOKIE_JAR
 # right before the removal. Google rotates session cookies during a long
 # download, so a jar taken when the download started (or dumped when it
@@ -1339,6 +1361,7 @@ main() {
   # whole browser session.
   if $REMOVE_FROM_WL && ! $DRY_RUN; then
     wl_identity || exit 1
+    confirm_forwarded_archive || exit 1
     if [ -n "$WL_FILE" ]; then
       WL_COOKIE_JAR="$WL_FILE"
     else

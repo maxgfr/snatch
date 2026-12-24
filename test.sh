@@ -911,6 +911,20 @@ FAKEEOF
     run_test "the removal reads the archive forwarded to yt-dlp (${form%"$WLDIR"*})" \
       "$([ "$(head -1 "$FAKE_LOG")" = "--remove-from-wl|$WLDIR/jar.txt|$WLDIR/custom.archive" ] && echo true || echo false)"
   done
+  # Every video of a forwarded archive goes, whatever list it came from: asked first, in a terminal.
+  if declare -F at_terminal >/dev/null; then REAL_AT_TERMINAL=$(declare -f at_terminal); fi
+  asks_archive() { # <in a terminal?> <answer>
+    eval "at_terminal() { $1; }"
+    confirm_forwarded_archive <<< "$2" > "$WLDIR/out" 2>&1
+  }
+  run_test "a forwarded archive is confirmed before its videos leave Watch Later" \
+    "$(asks_archive true y && grep -q "1 video(s)" "$WLDIR/out" && echo true || echo false)"
+  run_test "a forwarded archive is refused by default" "$(asks_archive true "" && echo false || echo true)"
+  run_test "a script goes on with a forwarded archive, told what it removes" \
+    "$(asks_archive false "" && grep -q "1 video(s)" "$WLDIR/out" && echo true || echo false)"
+  YTDLP_EXTRA=()
+  run_test "the folder's own archive asks nothing" "$(asks_archive true "" && [ ! -s "$WLDIR/out" ] && echo true || echo false)"
+  eval "${REAL_AT_TERMINAL:-}"
   YTDLP_EXTRA=(--no-download-archive)
   : > "$FAKE_LOG"
   FAKE_RC=0 remove_archived_from_watch_later > "$WLDIR/out" 2>&1 || true

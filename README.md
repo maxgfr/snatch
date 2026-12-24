@@ -189,6 +189,9 @@ know. If some videos failed, the ones that did download are still removed.
 - If the removal fails, the videos stay downloaded and snatch exits with an
   error. Rerun the same command: the archive skips what's already there and
   the removal is tried again.
+- With an archive of your own (`-- --download-archive`) that already records
+  videos, snatch asks before it starts: they all leave the list. Run from a
+  script, it only says so.
 - With `-n`, snatch only says how many archived videos it would remove.
 - Only the first page of the list (about 100 videos) is read to check what's
   in it. Archived videos further down are still removed.
